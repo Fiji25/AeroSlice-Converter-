@@ -15,7 +15,11 @@ def parser():
     selftest=sub.add_parser("self-test",help="自动检查桌面渲染、后台转换和导出")
     selftest.add_argument("--output",required=True,type=Path)
     selftest.add_argument("--input",type=Path,help="使用指定真实模型检查导入、零件树与三维渲染")
-    selftest.add_argument('--reconstruction',choices=['layered','continuous'],default='layered')
+    selftest.add_argument('--reconstruction',choices=['layered','continuous'],default='continuous')
+    selftest.add_argument('--mode',choices=['regular','even-odd'],help='GUI结果复用测试的转换模式')
+    selftest.add_argument('--flat-base',action='store_true',help='GUI结果复用测试启用原始平底')
+    selftest.add_argument('--verify-template',type=Path,help='GUI自测时同时运行完整拓竹刀路验证')
+    selftest.add_argument('--slicer-exe',type=Path)
     selftest.add_argument('--reuse-converted',action='store_true',help='检查先转换再直接导出的GUI流程，需指定input')
     selftest.add_argument('--recover-surface-role',action='store_true',help='按0.25mm层高、0.42mm壁厚和分件导出复现Surface类型误选')
     f = sub.add_parser("fixtures", help="生成合法的合成航模测试数据")
@@ -27,8 +31,14 @@ def parser():
         c.add_argument("inputs", nargs="+", type=Path)
         c.add_argument("--output", required=True, type=Path)
         c.add_argument("--mode", choices=["regular","even-odd"])
-        c.add_argument('--reconstruction',choices=['layered','continuous','manual'],default='layered',help='默认使用原方案逐层轮廓重建')
+        c.add_argument('--reconstruction',choices=['layered','continuous','manual'],default='continuous',help='默认连续薄壁实体重建；layered 为旧逐层方案')
         c.add_argument('--layer-height',type=float,default=.2,help='逐层重建层高，输出切片必须保持一致')
+        c.add_argument('--flat-base',action='store_true',help='连续薄壁：将具有闭合平底的零件截到原始底面')
+        gate=c.add_mutually_exclusive_group(required=True)
+        gate.add_argument('--verify-template',type=Path,help='用完整拓竹3MF项目的打印机/工艺/耗材验证导出')
+        gate.add_argument('--geometry-only',action='store_true',help='明确仅导出几何，不声称已验证刀路')
+        c.add_argument('--slicer-exe',type=Path,help='拓竹切片器程序；与 --verify-template 配合使用')
+        c.add_argument('--no-optimize-paths',action='store_true',help='连续薄壁：使用旧曲面提取方式做对照')
         c.add_argument("--thickness",type=float,default=.45)
         c.add_argument("--tolerance",type=float,default=1e-6)
         c.add_argument("--format",choices=["stl","3mf"],default="3mf")
@@ -60,10 +70,16 @@ def main(argv=None):
             print(args.folder.resolve());return 0
         if args.command=="self-test":
             from .gui_selftest import run,run_import,run_reuse
+            verification=None
+            if args.verify_template:
+                from .verification import validate_config
+                verification=dict(executable=str(args.slicer_exe or ''),template=str(args.verify_template))
+                validate_config(verification)
             if args.reuse_converted or args.recover_surface_role:
                 if not args.input:raise ValueError('--reuse-converted需要指定--input')
-                return run_reuse(args.output,args.input,args.recover_surface_role)
-            return run_import(args.output,args.input,args.reconstruction) if args.input else run(args.output)
+                return run_reuse(args.output,args.input,args.recover_surface_role,args.reconstruction,
+                                 mode=args.mode,flat_base=args.flat_base,verification=verification)
+            return run_import(args.output,args.input,args.reconstruction,verification=verification) if args.input else run(args.output,verification=verification)
         if args.command=="analyze":
             from .analysis import analyze
             from .fileio import load_model
@@ -76,20 +92,27 @@ def main(argv=None):
             options=Options(mode,args.thickness,args.tolerance,not args.no_merge,not args.no_repair,
                             args.confirm_ambiguous,args.sections,args.max_faces)
             options.reconstruction=args.reconstruction;options.layer_height=args.layer_height
+            options.flat_base=args.flat_base
+            options.optimize_paths=not args.no_optimize_paths
             options.reverse_shell_normals=args.reverse_shell_normals
             roles=json.loads(args.roles.read_text(encoding="utf-8")) if args.roles else None
-            files=[]
-            for path in args.inputs:
-                if path.is_dir():files.extend(sorted(p for p in path.rglob("*") if p.suffix.lower() in (".stl",".3mf")))
-                else:files.append(path)
+            verification=None
+            if args.verify_template:
+                from .verification import validate_config
+                verification=dict(template=str(args.verify_template),executable=str(args.slicer_exe or ''))
+                validate_config(verification)
+            from .model_inputs import discover_models
+            discovered,skipped=discover_models(args.inputs)
+            files=[Path(p) for p in discovered]
+            if skipped:print(f"已忽略 {len(skipped)} 个 macOS 辅助文件",file=sys.stderr)
             if not files:raise ValueError("没有输入模型")
             if args.command=="batch":
-                result=run_batch(files,args.output,options,args.format,roles,args.open_role,ctx)
+                result=run_batch(files,args.output,options,args.format,roles,args.open_role,ctx,verification=verification)
                 print(json.dumps(result,ensure_ascii=False))
                 return 2 if any(e["status"]=="failed" for e in result["entries"]) else 0
             if len(files)!=1:raise ValueError("多文件请使用batch命令")
             folder=unique_folder(args.output)
-            result,paths=process_file(files[0],folder,options,args.format,roles,args.open_role,args.separate,ctx)
+            result,paths=process_file(files[0],folder,options,args.format,roles,args.open_role,args.separate,ctx,verification=verification)
             print(json.dumps(dict(status=result.report["status"],output=[str(p) for p in paths],report=str(folder/"conversion_report.json")),ensure_ascii=False))
         elif args.command=="gcode":
             from .gcode import parse_gcode,compare_paths

@@ -9,7 +9,14 @@ from .analysis import analyze
 from .gui import Window
 
 
-def run_reuse(output,source,recover_surface_role=False):
+def _configure_validation(window,verification):
+    window.verify_before_export.setChecked(bool(verification))
+    if verification:
+        window.verify_executable=verification['executable'];window.verify_template=verification['template']
+        window.refresh_verification_label()
+
+
+def run_reuse(output,source,recover_surface_role=False,reconstruction='continuous',*,mode=None,flat_base=False,verification=None):
     """Exercise the actual GUI buttons and spawned workers in the shipped EXE."""
     from .core import mesh_digest
     from .fileio import load_model
@@ -18,7 +25,10 @@ def run_reuse(output,source,recover_surface_role=False):
     source=Path(source).resolve();source_hash=sha256(source)
     C.QCoreApplication.setAttribute(C.Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app=W.QApplication.instance() or W.QApplication([])
-    window=Window();window.resize(1500,940);window.reconstruction.setCurrentIndex(0)
+    window=Window();_configure_validation(window,verification);window.resize(1500,940);window.reconstruction.setCurrentIndex(0 if reconstruction=='layered' else 1)
+    if mode is not None:window.mode.setCurrentIndex(0 if mode=='regular' else 1)
+    window.flat_base.setChecked(flat_base)
+    window.options().validate()
     window.output_format.setCurrentIndex(1)
     if recover_surface_role:
         window.layer_height.setValue(.25);window.thickness.setValue(.42);window.separate.setChecked(True)
@@ -71,7 +81,19 @@ def run_reuse(output,source,recover_surface_role=False):
             if state['stage']==2 and state['completed']=='convert':
                 assert window.result.report['status']=='geometry_passed'
                 checks.update(conversion_seconds=time.monotonic()-state['conversion_start'],
-                              method=window.result.report['method'])
+                              method=window.result.report['method'],
+                              mode=window.result.report['mode'],
+                              optimize_paths=window.options().optimize_paths,
+                              surface_extraction=[r.get('surface_extraction') for r in window.result.report.get('reconstruction',[])])
+                card=window.show_slicing_settings()
+                assert card is not None
+                card_text=card.findChild(W.QPlainTextEdit).toPlainText()
+                if reconstruction=='layered':assert f'Layer height: {window.layer_height.value():g} mm' in card_text
+                else:
+                    assert 'choose in your slicer' in card_text and window.layer_height.isHidden()
+                    checks['print_heights_chosen_in_slicer']=True
+                app.processEvents();card.grab().save(str(output/'settings_card.png'));card.close()
+                checks['settings_card_from_result']=True
                 if window.result.report['method']=='layered_sections':
                     records=window.result.report['reconstruction']
                     checks.update(layer_height_mm=window.layer_height.value(),thickness_mm=window.thickness.value(),
@@ -118,11 +140,11 @@ def run_reuse(output,source,recover_surface_role=False):
     return app.exec()
 
 
-def run(output):
+def run(output,*,verification=None):
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
     C.QCoreApplication.setAttribute(C.Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app=W.QApplication.instance() or W.QApplication([])
-    window=Window();window.reconstruction.setCurrentIndex(1);window.output_format.setCurrentIndex(0);window.resize(1680,1000)
+    window=Window();_configure_validation(window,verification);window.reconstruction.setCurrentIndex(1);window.output_format.setCurrentIndex(0);window.resize(1680,1000)
     old_output=window.output_path.text()
     window.output_path.setText(str(output))
     model=wing_with_ribs()
@@ -149,6 +171,8 @@ def run(output):
                 assert window.result is not None,window.report_box.toPlainText()
                 assert window.result.report['status']=='geometry_passed'
                 checks['regular_airfoil_ribs']='geometry_passed'
+                checks['slicer_validation']=window.result.report.get('slicer_validation',{})
+                if verification:assert checks['slicer_validation'].get('status')=='passed'
                 window.style_combo.setCurrentIndex(1)
                 window.camera(-60,22)
                 checks['one_click_export']=True;state['stage']=2
@@ -169,13 +193,13 @@ def run(output):
     return app.exec()
 
 
-def run_import(output,source,reconstruction='layered'):
+def run_import(output,source,reconstruction='continuous',*,verification=None):
     from .core import sha256
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
     source=Path(source).resolve();source_hash=sha256(source)
     C.QCoreApplication.setAttribute(C.Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app=W.QApplication.instance() or W.QApplication([])
-    window=Window();window.reconstruction.setCurrentIndex(0 if reconstruction=='layered' else 1);window.resize(1500,940)
+    window=Window();_configure_validation(window,verification);window.reconstruction.setCurrentIndex(0 if reconstruction=='layered' else 1);window.resize(1500,940)
     if reconstruction=='layered':window.output_format.setCurrentIndex(1)
     old_output=window.output_path.text();window.output_path.setText(str(output));window.show()
     started=time.monotonic();state={'stage':0,'heartbeat':0,'completed_job':None,'error':None};checks={}

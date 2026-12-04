@@ -40,7 +40,7 @@ class Part:
     name: str
     mesh: trimesh.Trimesh
     group: str = "object"
-    role: str = "auto"  # auto / solid / shell / sheet / keep
+    role: str = "auto"  # auto / surface / solid / shell / sheet / keep
     source_id: str = ""
 
     def copy(self, mesh=None):
@@ -75,6 +75,8 @@ class Options:
     reverse_shell_normals: bool = False
     reconstruction: str = "continuous"  # continuous / layered / manual
     layer_height: float = .2
+    flat_base: bool = False
+    optimize_paths: bool = True
 
     def validate(self):
         if self.reconstruction not in ('continuous','layered','manual'):
@@ -83,6 +85,8 @@ class Options:
             raise ValueError('重建层高必须为0.05–0.40 mm')
         if self.reconstruction == 'layered' and self.mode != 'even-odd':
             raise ValueError('逐层轮廓重建需要Even-Odd模式；请保持重建层高和原Z方向')
+        if self.flat_base and self.reconstruction != 'continuous':
+            raise ValueError('原始平底选项适用于连续薄壁重建')
         if self.mode not in ("regular", "even-odd"):
             raise ValueError("未知转换模式")
         if not np.isfinite(self.thickness) or not 0.01 <= self.thickness <= 10:

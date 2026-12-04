@@ -7,6 +7,7 @@ import time
 import zipfile
 from .core import Context, Cancelled, GeometryError, write_json
 from .gcode import parse_gcode
+from .platform_support import resolve_slicer_executable
 
 
 def _flags():
@@ -14,9 +15,7 @@ def _flags():
 
 
 def probe(executable, artifact_model=None, directory=None):
-    path = Path(executable)
-    if not path.is_file():
-        raise FileNotFoundError("切片器路径无效")
+    path = resolve_slicer_executable(executable)
     try:
         p = subprocess.run([str(path), "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=20, **_flags())
@@ -24,7 +23,7 @@ def probe(executable, artifact_model=None, directory=None):
     except subprocess.TimeoutExpired:
         return {"kind": "manual", "help": "--help在20秒内未返回，未确认CLI能力"}
     kind = "prusa" if "--export-gcode" in helptext else "bambu" if "--slice" in helptext and "--export-3mf" in helptext else "manual"
-    if kind == "manual" and artifact_model and path.name.lower() in ("bambu-studio.exe", "orca-slicer.exe"):
+    if kind == "manual" and artifact_model and path.name.lower() in ("bambu-studio.exe", "orca-slicer.exe", "bambustudio", "orcaslicer", "bambu-studio", "orca-slicer"):
         # Windows GUI launchers sometimes discard --help stdout. Confirm a real
         # documented export operation, rather than inferring CLI support from a name.
         work=Path(directory)
@@ -42,7 +41,7 @@ def probe(executable, artifact_model=None, directory=None):
                 if valid:
                     return {"kind":"bambu","help":helptext,"returncode":p.returncode,
                             "detection":"actual_3mf_export_verified",
-                            "note":"Windows帮助无输出；已确认实际3MF导出。--slice使用官方文档参数，切片能力以本次实际结果为准",
+                            "note":"帮助未确认能力参数；已确认实际3MF导出。--slice使用官方文档参数，切片能力以本次实际结果为准",
                             "documentation":"https://github.com/bambulab/BambuStudio/wiki/Command-Line-Usage"}
         except (OSError,subprocess.TimeoutExpired):
             pass
@@ -55,6 +54,7 @@ def probe(executable, artifact_model=None, directory=None):
 
 def run_slicer(executable, model_path, output_dir, settings=(), filament=None, ctx=None, timeout=240):
     ctx = ctx or Context()
+    executable=resolve_slicer_executable(executable)
     folder = Path(output_dir).resolve()
     folder.mkdir(parents=True, exist_ok=False)
     capability = probe(executable, model_path, folder/'probe')

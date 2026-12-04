@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aeroslice-converter"
+version = "0.3.0"
+description = "Offline aircraft surface mesh diagnosis and thin-wall conversion"
+requires-python = ">=3.11,<3.15"
+license = {text = "Personal educational build; includes separately licensed dependencies"}
+dependencies = ["numpy>=2.2,<3", "scipy>=1.15,<2", "trimesh>=4.7,<6", "networkx==3.5", "manifold3d>=3.0,<4", "meshlib-core==3.1.4.297", "shapely>=2.0,<3", "rtree>=1.4,<2", "defusedxml>=0.7,<1", "PySide6-Essentials>=6.8,<7", "pyqtgraph>=0.13,<1", "PyOpenGL>=3.1,<4"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyinstaller>=6"]
+
+[project.scripts]
+aeroslice = "aeroslice.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

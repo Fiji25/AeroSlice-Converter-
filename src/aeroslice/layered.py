@@ -145,7 +145,7 @@ def convert_layered(model,options=None,ctx=None):
     if hashes!=[mesh_digest(p.mesh) for p in model.parts]:raise GeometryError('源几何发生变化')
     result_model=Model(output,model.source,model.warnings.copy(),dict(layered_requirements=dict(
         method='layered_sections',layer_height_mm=h,z_origin_mm=base,line_width_mm=options.thickness,
-        slicing_mode='even_odd',recommended_wall_generator='arachne',wall_loops=1,infill_percent=100,
+        slicing_mode='even_odd',recommended_wall_generator='arachne',wall_loops=3,infill_percent=100,
         top_layers=0,bottom_layers=0,preserve_z_direction=True,adaptive_layers=False)))
     before=_summary(model.parts,True);after=_summary(output)
     volume=sum(abs(p.mesh.volume) for p in output)

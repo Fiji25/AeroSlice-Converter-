@@ -1,0 +1,15 @@
+{
+  "version": "0.3.0",
+  "tests_passed": 131,
+  "local_validation_date": "2026-12-02",
+  "packaged_gui_and_cli": "passed",
+  "synthetic_wing": {
+    "printer": "Bambu Lab P1S 0.4",
+    "layers": 160,
+    "boundary_samples": 415214,
+    "missing_samples": 0
+  },
+  "StartUP_wing_2": "rejected: local end-contour omissions",
+  "X2D_P2S": "not_independently_validated",
+  "physical_print_validation": "not_run"
+}

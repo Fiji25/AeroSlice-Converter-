@@ -73,7 +73,70 @@ def _repair_generated_surface(mesh,ctx):
     return initial
 
 
-def _rebuild(mesh,thickness,resolution,ctx):
+def _recheck_source_signs(mesh,native,points,signed,tolerance,ctx):
+    """Resolve disputed pseudonormal signs, without accepting uncovered points.
+
+    A nearest-face pseudonormal can classify an interior point as exterior at a
+    concave junction. Only correct it on a closed, outward-oriented volume when
+    both winding number and an independent ray-parity query confirm containment.
+    """
+    from meshlib import mrmeshpy as mm
+    candidates=np.flatnonzero(signed>tolerance)
+    if not len(candidates) or not mesh.is_volume:return signed,0
+    ctx.check(79,f'复核局部内外判定：{len(candidates)} 个源点')
+    vectors=mm.std_vector_Vector3_float()
+    for point in points[candidates]:vectors.append(mm.Vector3f(*point))
+    winding=mm.std_vector_float()
+    mm.FastWindingNumber(native).calcFromVector(winding,vectors,8.,mm.FaceId(),_callback(ctx.scaled(79,80)))
+    values=np.array(list(winding))
+    inside=mesh.contains(points[candidates])
+    confirmed=candidates[(values>.95)&(values<1.05)&inside]
+    checked=signed.copy();checked[confirmed]=-checked[confirmed]
+    return checked,len(confirmed)
+
+
+def _restore_flat_base(source, solid, ctx):
+    """Trim generated material below an existing closed, planar bottom rim."""
+    import manifold3d as md
+    import shapely
+
+    z_base = float(source.bounds[0, 2])
+    open_edges = source.edges_unique[np.bincount(source.edges_unique_inverse) == 1]
+    points = source.vertices[open_edges]
+    on_base = (np.abs(points[:, :, 2] - z_base) <= 1e-5).all(axis=1)
+    if not on_base.any() or solid.bounds[0, 2] >= z_base:
+        return solid, None
+
+    lines = shapely.linestrings(points[on_base, :, :2])
+    outline = shapely.union_all(lines)
+    closed_regions = shapely.polygonize(shapely.get_parts(outline))
+    if closed_regions.is_empty:
+        return solid, None
+
+    ctx.check(71, '保留原始平底，去除重建时向下延伸的材料')
+    manifold = md.Manifold(md.Mesh64(np.array(solid.vertices, dtype=np.float64, order='C', copy=True),
+                                     np.array(solid.faces, dtype=np.uint64, order='C', copy=True)))
+    if manifold.status() != md.Error.NoError:
+        raise GeometryError('平底处理无法读取生成薄壁，请取消平底选项后核对底面')
+    clipped = manifold.trim_by_plane((0, 0, 1), z_base)
+    ctx.check()
+    if clipped.status() != md.Error.NoError or clipped.is_empty():
+        raise GeometryError('平底处理未形成有效实体，请取消平底选项后核对底面')
+
+    data = clipped.to_mesh64()
+    # Validate at STL coordinate precision. A cut may leave triangles whose
+    # distinct double-precision vertices become identical when serialized.
+    vertices = data.vert_properties[:, :3].astype(np.float32)
+    result = canonical(trimesh.Trimesh(vertices, data.tri_verts, process=False))
+    faces = np.sort(result.faces, axis=1)
+    keep = (np.diff(faces, axis=1) != 0).all(axis=1)
+    if not keep.all():
+        result.update_faces(keep)
+        result.remove_unreferenced_vertices()
+    return result, z_base
+
+
+def _rebuild(mesh,thickness,resolution,ctx,*,flat_base=False,optimize_paths=True):
     from meshlib import mrmeshpy as mm,mrmeshnumpy as mn
     source,duplicates=_clean_surface(mesh)
     voxel=_voxel_size(source.area,thickness,resolution)
@@ -82,7 +145,8 @@ def _rebuild(mesh,thickness,resolution,ctx):
     params=mm.OffsetParameters();params.voxelSize=voxel
     params.signDetectionMode=mm.SignDetectionMode.Unsigned
     params.callBack=_callback(ctx.scaled(0,25))
-    try:out=mm.offsetMesh(mm.MeshPart(native),thickness/2,params)
+    extraction=mm.mcOffsetMesh if optimize_paths else mm.offsetMesh
+    try:out=extraction(mm.MeshPart(native),thickness/2,params)
     except RuntimeError:
         ctx.check();raise
     ctx.check(25,'压缩曲面网格')
@@ -123,6 +187,11 @@ def _rebuild(mesh,thickness,resolution,ctx):
     repaired_pairs=_repair_generated_surface(out,ctx)
     mesh_out=trimesh.Trimesh(np.array(mn.getNumpyVerts(out),copy=True),
                              np.array(mn.getNumpyFaces(out.topology),copy=True),process=False)
+    flat_base_z=None
+    if flat_base:
+        mesh_out,flat_base_z=_restore_flat_base(source,mesh_out,ctx)
+        if flat_base_z is not None:
+            out=_native(mesh_out)
     # Optional local QA artifact, disabled in normal application runs.
     import os
     if cache:=os.environ.get('AEROSLICE_QA_CACHE'):
@@ -137,6 +206,8 @@ def _rebuild(mesh,thickness,resolution,ctx):
         if i%2048==0:ctx.check(72+int(8*i/len(points)),'核对原始结构覆盖')
         signed.append(mm.findSignedDistance(mm.Vector3f(*point),mp).dist)
     signed=np.array(signed)
+    raw_max_signed=float(signed.max())
+    signed,sign_corrections=_recheck_source_signs(mesh_out,out,points,signed,voxel*.2,ctx)
     # Check the reverse direction too: surface proximity alone cannot prove that
     # a closed aircraft cavity has remained empty, so probe remote void locations.
     sample=mesh_out.vertices[np.linspace(0,len(mesh_out.vertices)-1,min(20000,len(mesh_out.vertices)),dtype=int)]
@@ -152,9 +223,13 @@ def _rebuild(mesh,thickness,resolution,ctx):
     if abs(mesh_out.volume)>source.area*thickness*1.5:
         raise GeometryError('实体体积异常增大，拒绝导出可能实心化的模型')
     return mesh_out,dict(voxel_mm=voxel,requested_resolution_mm=resolution,precision_adjusted=bool(voxel>resolution),decimation_error_mm=settings.maxError,
+        flat_base_z_mm=flat_base_z,
+        surface_extraction='marching_cubes' if optimize_paths else 'dual_marching_cubes',
         duplicate_source_faces_removed=duplicates,generated_zero_volume_faces_removed=removed_null,
         generated_intersection_pairs_relaxed=relaxed_pairs,
         generated_intersection_pairs_repaired=repaired_pairs,
+        source_pseudonormal_sign_corrections=sign_corrections,raw_max_source_signed_distance_mm=raw_max_signed,
+        containment_recheck='positive candidates on a closed volume require winding beta=8 in (0.95,1.05) AND independent ray parity',
         source_points_checked=len(points),source_points_outside=0,output_surface_samples=len(distance),
         max_surface_distance_mm=float(distance.max()),mean_surface_distance_mm=float(distance.mean()),
         allowed_surface_distance_mm=limit,void_probes=len(voids),unexpected_filled_voids=0,
@@ -195,9 +270,18 @@ def _certify(source,output,options,ctx,started,method,records,hashes):
     actions=['原有封闭实体原尺寸导出'] if method=='preserved_closed_mesh' else [
         f'复杂曲面以{options.thickness:g}mm双侧薄壁实体化；外轮廓约向外偏移{options.thickness/2:g}mm',
         '核对全部源顶点/面心、输出表面抽样距离及空腔抽样；未逐三角形单独加厚或填实空腔']
+    if options.flat_base:
+        for record in records:
+            z=record['flat_base_z_mm']
+            if z is None:
+                actions.append(f"{record['name']} 未检测到可截平的闭合底边，采用常规连续薄壁")
+            else:
+                actions.append(f"{record['name']} 已保留原始平底，Z={z:.5f} mm")
+    if records and options.optimize_paths:
+        actions.append('按距离场直接提取连续薄壁，再执行受限减面及完整几何检查')
     return Conversion(output,dict(mode=options.mode,method=method,thickness_mm=options.thickness,
         options=options.__dict__,status='geometry_passed',before=before,after=after,comparison=comparison,
-        actions=actions,issues=[],reconstruction=records,even_odd_recommended=False,
+        actions=actions,issues=[],reconstruction=records,even_odd_recommended=options.mode=='even-odd',
         source_mesh_sha256=hashes,source_mesh_unchanged=True,
         structure_loss='全部源顶点及面心覆盖检查通过；孔槽细节受壁厚与重建精度影响，非无损转换',
         elapsed_seconds=round(time.monotonic()-started,3),
@@ -209,18 +293,26 @@ def convert_ready(model,options=None,ctx=None,auto_surface=True,resolution=.1):
     if options.reconstruction=='layered':
         from .layered import convert_layered
         return convert_layered(model,options,ctx)
+    if model.metadata.get('layered_requirements'):
+        raise GeometryError('这是已转换的逐层成品；连续重建必须重新导入原始Surface模型，不能再次加厚逐层成品。')
     if not np.isfinite(resolution) or not .04<=resolution<=.2:raise GeometryError('曲面重建精度必须为0.04–0.20 mm')
     if sum(len(p.mesh.faces) for p in model.parts)>options.max_faces:raise GeometryError('输入总面数超过处理限制')
     started=time.monotonic();hashes=[mesh_digest(p.mesh) for p in model.parts]
-    if options.mode!='regular':
+    automatic=auto_surface and all(p.role in ('auto','surface','solid','keep') for p in model.parts)
+    rebuild_for_even_odd=options.reconstruction=='continuous' and options.mode=='even-odd' and automatic
+    if options.flat_base and not automatic:
+        raise GeometryError('平底处理需要自动判断并启用双侧薄壁；已有实体请选择保留闭合实体')
+    if options.mode!='regular' and not rebuild_for_even_odd:
         if any(not p.mesh.is_volume for p in model.parts):
-            raise GeometryError('此模型含开放曲面，Even-Odd不能生成可直接切片的薄壁实体。请将模式切换为Regular，再点击一键转换并导出。')
+            raise GeometryError('此模型含开放曲面。使用连续薄壁与Even-Odd时，请选自动判断并启用双侧薄壁；精确偏移请用Regular。')
         return convert(model,options,ctx)
-    if all(p.mesh.is_volume and p.role in ('auto','solid','keep') for p in model.parts):
+    if not rebuild_for_even_odd and all(p.mesh.is_volume and p.role in ('auto','solid','keep') for p in model.parts):
         output=Model([p.copy() for p in model.parts],model.source,model.warnings.copy())
         return _certify(model,output,options,ctx,started,'preserved_closed_mesh',[],hashes)
-    automatic=auto_surface and all(p.role in ('auto','solid','keep') for p in model.parts)
-    requires_rebuild=any(p.role=='auto' and not p.mesh.is_volume and infer_role(p.mesh)[0]=='unknown' for p in model.parts)
+    requires_rebuild=rebuild_for_even_odd or options.flat_base or any(p.role=='surface' or
+        (p.role=='auto' and not p.mesh.is_volume and infer_role(p.mesh)[0]=='unknown') for p in model.parts)
+    if any(p.role=='surface' for p in model.parts) and not automatic:
+        raise GeometryError('Surface外皮类型需要启用复杂曲面自动转为双侧薄壁')
     if not (automatic and requires_rebuild):
         try:return convert(model,options,ctx)
         except GeometryError:
@@ -229,14 +321,17 @@ def convert_ready(model,options=None,ctx=None,auto_surface=True,resolution=.1):
     for i,p in enumerate(model.parts):groups[p.group if options.merge else str(i)].append(p)
     out=[];records=[]
     for i,(group,parts) in enumerate(groups.items()):
-        if all(p.mesh.is_volume for p in parts):out.extend(p.copy() for p in parts);continue
-        kept=[p for p in parts if p.role in ('solid','keep')]
+        if not rebuild_for_even_odd and all(p.mesh.is_volume and p.role!='surface' for p in parts):out.extend(p.copy() for p in parts);continue
+        kept=[p for p in parts if p.role in ('solid','keep') or
+              (not rebuild_for_even_odd and p.role=='auto' and p.mesh.is_volume)]
         if any(not p.mesh.is_volume for p in kept):raise GeometryError('待保留零件仍为开放曲面，请勾选转换或指定正确结构类型')
         out.extend(p.copy() for p in kept)
-        surfaces=[p for p in parts if p.role=='auto']
+        surfaces=[p for p in parts if p.role in ('auto','surface') and all(p is not k for k in kept)]
         if not surfaces:continue
         joined=trimesh.util.concatenate([p.mesh for p in surfaces])
-        result,record=_rebuild(joined,options.thickness,resolution,ctx.scaled(int(75*i/len(groups)),int(75*(i+1)/len(groups))))
+        result,record=_rebuild(joined,options.thickness,resolution,ctx.scaled(int(75*i/len(groups)),int(75*(i+1)/len(groups))),
+                               flat_base=options.flat_base,optimize_paths=options.optimize_paths)
         record.update(name=surfaces[0].name,group=group,source_parts=[p.name for p in surfaces])
         records.append(record);out.append(Part(surfaces[0].name+' [薄壁成品]',result,group,'solid'))
-    return _certify(model,Model(out,model.source,model.warnings.copy()),options,ctx,started,'unsigned_distance_thinwall',records,hashes)
+    method='unsigned_distance_thinwall' if records else 'preserved_closed_mesh'
+    return _certify(model,Model(out,model.source,model.warnings.copy()),options,ctx,started,method,records,hashes)

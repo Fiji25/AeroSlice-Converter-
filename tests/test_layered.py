@@ -111,19 +111,21 @@ def test_explicit_solid_is_preserved_and_original_3mf_surface_is_converted(tmp_p
     assert result.report['reconstruction'][0]['layer_count']==10
     assert result.model.mesh.volume==pytest.approx(convert_layered(Model([Part('surface',source)]),options()).model.mesh.volume)
 
-def test_gui_defaults_to_initial_route_and_buttons_capture_settings(app,monkeypatch,tmp_path):
+def test_gui_defaults_to_continuous_and_retains_legacy_route(app,monkeypatch,tmp_path):
     from aeroslice.gui import Window
     window=Window();old_output=window.output_path.text();window.models=[Model([Part('sheet',sheet())])]
     window.add_model(window.models[0],{'parts':[{'reason':'test','self_intersections':{'pairs':[]}}]})
-    assert window.reconstruction.currentIndex()==0 and window.mode.currentIndex()==1
-    assert not window.mode.isEnabled() and window.layer_height.isEnabled()
+    assert window.reconstruction.currentIndex()==1 and window.mode.currentIndex()==0
+    assert window.mode.isEnabled() and not window.layer_height.isEnabled()
+    assert window.verify_before_export.isChecked()
+    window.verify_before_export.setChecked(False)
     jobs=[];monkeypatch.setattr(window,'start_job',lambda name,args:jobs.append((name,args)))
     window.output_path.setText(str(tmp_path));window.layer_height.setValue(.25)
     window.quick_export_btn.click()
-    assert jobs[0][1]['options'].reconstruction=='layered'
+    assert jobs[0][1]['options'].reconstruction=='continuous'
     assert jobs[0][1]['options'].layer_height==.25
-    window.reconstruction.setCurrentIndex(1)
-    assert window.mode.currentIndex()==0 and not window.layer_height.isEnabled()
+    window.reconstruction.setCurrentIndex(0)
+    assert window.mode.currentIndex()==1 and window.layer_height.isEnabled()
     window.output_path.setText(old_output);window.close()
 
 
@@ -165,7 +167,7 @@ def test_gui_can_still_preserve_a_valid_closed_solid(app,monkeypatch):
 
 def test_gui_role_labels_follow_method_without_changing_selection(app):
     from aeroslice.gui import Window
-    window=Window();part=Part('surface',sheet());model=Model([part]);window.models=[model]
+    window=Window();window.reconstruction.setCurrentIndex(0);part=Part('surface',sheet());model=Model([part]);window.models=[model]
     window.add_model(model,{'parts':[{'reason':'test','self_intersections':{'pairs':[]}}]})
     combo=window.tree.itemWidget(window.rows[0],2)
     assert combo.currentText()=='Surface 自动重建'

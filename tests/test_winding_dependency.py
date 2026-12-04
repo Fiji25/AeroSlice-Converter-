@@ -18,9 +18,9 @@ def test_even_odd_repairs_inconsistent_winding_with_required_dependency():
     assert mesh_digest(mesh)==digest
 
 
-def test_one_click_even_odd_open_surfaces_give_actionable_mode_error():
+def test_manual_even_odd_open_surfaces_give_actionable_mode_error():
     with pytest.raises(GeometryError,match='Regular'):
-        convert_ready(Model([Part('开放加强片',sheet())]),Options(mode='even-odd'))
+        convert_ready(Model([Part('开放加强片',sheet())]),Options(mode='even-odd',reconstruction='manual'))
 
 
 def test_large_part_keeps_four_cells_across_wall_when_grid_adjusts():

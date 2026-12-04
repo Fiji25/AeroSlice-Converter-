@@ -23,7 +23,7 @@ def execute_job(job, args, queue, cancel):
                 raise GeometryError('转换结果未通过成品检查，不能直接导出')
             ctx.check(0,'复用已转换结果，正在保存模型')
             paths=save_conversion(converted,args['folder'],args['format'],args['separate'],ctx,
-                write_report=False,output_name=args.get('output_name','converted'),auto_number=True)
+                write_report=False,output_name=args.get('output_name','converted'),auto_number=True,verification=args.get('verification'))
             result={'paths':[str(p) for p in paths],'report':converted.report}
         elif job == "export":
             from .ready import convert_ready
@@ -42,12 +42,12 @@ def execute_job(job, args, queue, cancel):
                 converted.report.update(source_file=source,source_file_sha256=source_hash,source_file_unchanged=True)
             ctx.check(92,'写出模型文件')
             paths=save_conversion(converted,args['folder'],args['format'],args['separate'],ctx.scaled(93,99),
-                write_report=False,output_name=args.get('output_name','converted'),auto_number=True)
+                write_report=False,output_name=args.get('output_name','converted'),auto_number=True,verification=args.get('verification'))
             result={'result':converted,'paths':[str(p) for p in paths]}
         elif job == "batch":
             from .batch import run_batch
             result = run_batch(args["files"], args["folder"], args["options"], args["format"],
-                               open_role=args.get("open_role"), ctx=ctx,write_reports=False)
+                               open_role=args.get("open_role"), ctx=ctx,write_reports=False,verification=args.get('verification'))
         elif job == "slice":
             from .slicer import run_slicer
             result = run_slicer(args["exe"], args["model_path"], args["folder"], args["settings"], args["filament"], ctx)

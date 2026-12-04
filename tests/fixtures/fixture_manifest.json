@@ -1,0 +1,14 @@
+{
+  "license": "CC0-1.0",
+  "models": [
+    "closed_wing",
+    "open_wing",
+    "wing_internal_cross_ribs",
+    "open_sheet",
+    "through_hole",
+    "overlap_wings",
+    "multi_parts",
+    "nonmanifold"
+  ],
+  "notes": "自主生成；NACA0018外皮采用有限尾缘；不代表商业模型验收"
+}

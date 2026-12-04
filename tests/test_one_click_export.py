@@ -42,7 +42,7 @@ def app():
 
 @pytest.mark.parametrize('button',['save_btn','quick_export_btn'])
 def test_export_button_starts_conversion_with_current_settings(app,monkeypatch,tmp_path,button):
-    window=Window()
+    window=Window();window.verify_before_export.setChecked(False)
     old_output=window.output_path.text()
     model=Model([Part('airfoil',wing(),role='solid')])
     window.models.append(model)
@@ -71,7 +71,7 @@ def test_missing_input_and_worker_error_are_prominent(app):
 @pytest.fixture
 def converted_window(app,monkeypatch,tmp_path):
     from aeroslice.converters import Conversion
-    window=Window();old_output=window.output_path.text()
+    window=Window();window.verify_before_export.setChecked(False);old_output=window.output_path.text()
     monkeypatch.setattr(window,'refresh_views',lambda:None)
     monkeypatch.setattr(window,'render_report',lambda report:None)
     model=Model([Part('airfoil',wing(),role='solid'),Part('second',wing(),role='solid')])
@@ -106,7 +106,8 @@ def test_convert_then_export_reuses_result_and_output_preferences(converted_wind
 @pytest.mark.parametrize('change',[
     lambda w:w.thickness.setValue(.6),
     lambda w:w.layer_height.setValue(.25),
-    lambda w:w.reconstruction.setCurrentIndex(1),
+    lambda w:w.reconstruction.setCurrentIndex(0),
+    lambda w:w.optimize_paths.setChecked(False),
     lambda w:w.precision.setCurrentIndex(1),
     lambda w:w.merge.setChecked(False),
     lambda w:w.surface_resolution.setValue(.12),

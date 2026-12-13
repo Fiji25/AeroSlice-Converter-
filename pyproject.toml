@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aeroslice-converter"
-version = "0.3.0"
+version = "0.3.4"
 description = "Offline aircraft surface mesh diagnosis and thin-wall conversion"
 requires-python = ">=3.11,<3.15"
 license = {text = "Personal educational build; includes separately licensed dependencies"}
@@ -20,5 +20,7 @@ aeroslice = "aeroslice.cli:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
+# Avoid closing native MeshLib's stderr handle during pytest teardown on Windows.
+addopts = "--capture=sys"
 testpaths = ["tests"]
 pythonpath = ["src"]

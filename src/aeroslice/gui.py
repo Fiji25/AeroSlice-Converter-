@@ -10,6 +10,7 @@ from collections import defaultdict
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 import pyqtgraph.opengl as gl
+from pyqtgraph.opengl import shaders
 from . import __version__
 from .core import Model, Options, write_json, conversion_digest
 from .converters import Conversion
@@ -22,6 +23,63 @@ from .platform_support import resolve_slicer_executable
 ROLE_NAMES = {"auto":"自动判断", "shell":"外壳（向内加厚）", "sheet":"加强片（双侧加厚）", "solid":"保留闭合实体", "keep":"原样保留/待确认", "surface":"Surface 外皮（含封闭曲面，双侧薄壁）"}
 COLORS = {"auto":(.42,.67,.86,1), "shell":(.21,.65,.96,1), "sheet":(1,.65,.22,1),
           "solid":(.32,.82,.61,1), "keep":(.83,.48,.91,1), "result":(.28,.88,.67,1)}
+
+
+SKIN_SHADER = shaders.ShaderProgram('aeroslice_skin', [
+    shaders.VertexShader("""
+        varying vec3 normal;
+        void main() {
+            normal = gl_NormalMatrix * gl_Normal;
+            gl_FrontColor = gl_BackColor = gl_Color;
+            gl_Position = ftransform();
+        }
+    """),
+    shaders.FragmentShader("""
+        varying vec3 normal;
+        void main() {
+            vec3 n = normalize(normal);
+            if (!gl_FrontFacing) n = -n;
+            float key = max(dot(n, normalize(vec3(-0.45,0.7,0.65))),0.);
+            float fill = max(dot(n, normalize(vec3(0.7,-0.55,0.4))),0.);
+            gl_FragColor = vec4(gl_Color.rgb * (0.43 + 0.56*key + 0.24*fill), gl_Color.a);
+        }
+    """)
+])
+
+
+class SkinPreview(gl.MeshData):
+    """Use angle-weighted normals and split lighting at sharp corners only."""
+    def __init__(self, meshes):
+        vertices, faces, normals = [], [], []
+        offset = 0
+        for mesh in meshes:
+            xyz, tri = np.asarray(mesh.vertices), np.asarray(mesh.faces)
+            face_normals = mesh.face_normals
+            angles = mesh.face_angles
+            mean = np.zeros_like(xyz)
+            for k, col in enumerate(tri.T):
+                np.add.at(mean,col,angles[:,k,None]*face_normals)
+            mean /= np.maximum(np.linalg.norm(mean,axis=1,keepdims=True),1e-15)
+            indices = tri.copy()
+            extra = len(xyz)
+            vertices.append(xyz)
+            normals.append(mean)
+            for k, col in enumerate(tri.T):
+                sharp = np.einsum('ij,ij->i',mean[col],face_normals) < .94
+                count = int(sharp.sum())
+                if count:
+                    indices[sharp,k] = extra + np.arange(count)
+                    vertices.append(xyz[col[sharp]])
+                    normals.append(face_normals[sharp])
+                    extra += count
+            faces.append(indices+offset)
+            offset += extra
+        super().__init__(vertexes=np.vstack(vertices).astype(np.float32),
+                         faces=np.vstack(faces).astype(np.uint32))
+        self.lighting = np.ascontiguousarray(np.vstack(normals),dtype=np.float32)
+
+    def vertexNormals(self,indexed=None):
+        return self.lighting[self.faces()] if indexed=='faces' else self.lighting
 
 
 class View(gl.GLViewWidget):
@@ -103,7 +161,7 @@ class Window(W.QMainWindow):
     operationFailed=C.Signal(str)
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"AeroSlice Converter · 航模切片兼容转换器 {__version__}")
+        self.setWindowTitle(f"AeroSlice Converter · 航模切片兼容转换器 {__version__} · 精细曲面版")
         self.resize(1500,940)
         self.models=[];self.parts=[];self.rows=[];self.result=None;self.last_output=None;self.pending=[];self.problem_faces={}
         self.result_key=None;self._job_result_key=None
@@ -163,7 +221,8 @@ class Window(W.QMainWindow):
         toolbar=W.QHBoxLayout();cl.addLayout(toolbar)
         self.compare_combo=W.QComboBox();self.compare_combo.addItems(["左右比较（同步视角）","半透明叠加","仅转换结果","表面偏差颜色"])
         self.compare_combo.currentIndexChanged.connect(self.refresh_views);toolbar.addWidget(self.compare_combo)
-        self.style_combo=W.QComboBox();self.style_combo.addItems(["实体","网格边","线框","透明"])
+        self.style_combo=W.QComboBox();self.style_combo.addItems(["平滑预览","网格边","线框","透明","逐面明暗"])
+        self.style_combo.setToolTip("平滑预览只改变光照。切换到逐面明暗或网格边可检查真实三角面。")
         self.style_combo.currentIndexChanged.connect(self.refresh_views);toolbar.addWidget(self.style_combo)
         for text,az,el in (("等轴",-45,25),("正视",-90,0),("侧视",0,0),("俯视",-90,90)):
             self._button(text,lambda _=False,a=az,e=el:self.camera(a,e),toolbar)
@@ -175,7 +234,7 @@ class Window(W.QMainWindow):
         self.view_note=W.QLabel("原始模型                                      转换结果  ·  左键旋转 / 中键平移 / 滚轮缩放")
         cl.addWidget(self.view_note)
         self.report_box=W.QTextBrowser();self.report_box.setMinimumHeight(190);self.report_box.setMaximumHeight(270)
-        self.report_box.setPlainText('0.3.0 默认连续薄壁实体，供拓竹 Regular 普通模式切片。\n导入原始 STL / 3MF；封闭但无厚度的外皮请指定 Surface 外皮，真正实体选择保留闭合实体。\n先配置右侧拓竹项目模板，再一键转换并导出；实际刀路覆盖检查通过后才发布模型。')
+        self.report_box.setPlainText('0.3.4 · 需要在拓竹里调整墙数和填充时，导入原始 P3，选择右侧“拓竹奇偶项目”，再选“保筋板与开口”。\n项目模式读取完整文件，单独核对原曲面和开口采样点。请在拓竹中以项目方式打开并切片，复核开孔、壁线和重量。\n“一键转换并导出”仍使用原有固定壁厚流程。')
         cl.addWidget(self.report_box)
         split.addWidget(center)
         right=W.QWidget();rl=W.QVBoxLayout(right);rl.setContentsMargins(3,0,0,0)
@@ -200,6 +259,14 @@ class Window(W.QMainWindow):
         self.optimize_paths.setChecked(True)
         self.optimize_paths.setToolTip("从原始曲面距离场提取薄壁，核对外皮和加强筋覆盖；实际空驶与碎段取决于切片器走线。")
         form.addRow(self.optimize_paths)
+        self.refine_surface=W.QCheckBox("贴合原始曲面（减轻细纹）")
+        self.refine_surface.setChecked(True)
+        self.refine_surface.setToolTip("在双侧薄壁上微调平缓区域的顶点，使其更接近目标半壁厚。保留锐折与筋板交界。请使用原始 Surface 文件。")
+        form.addRow(self.refine_surface)
+        self.smooth_skin=W.QCheckBox("精细平顺（减少折面）")
+        self.smooth_skin.setChecked(True)
+        self.smooth_skin.setToolTip("在连续双侧薄壁上保留更多曲面细节，沿法线小幅平顺，保护锐折与交界。会增加面数和处理时间。关闭后恢复上一版网格处理。")
+        form.addRow(self.smooth_skin)
         self.flat_base=W.QCheckBox("保留原始平底（改善首层接触）")
         self.flat_base.setToolTip("检测原始模型的闭合底边，去除重建时向下延伸的薄壁；弧底继续按常规方式重建。")
         form.addRow(self.flat_base)
@@ -221,6 +288,7 @@ class Window(W.QMainWindow):
         ol.addWidget(self.output_path);self._button("选择输出目录",self.choose_output,ol)
         self.output_format=W.QComboBox();self.output_format.addItems(["3MF（多对象毫米模型）","STL（无对象/单位语义）"]);ol.addWidget(self.output_format)
         self.output_format.setCurrentIndex(1)
+        self.editable_btn=self._button('拓竹奇偶项目 · 可调墙数与填充…',self.editable_dialog,ol)
         self.separate=W.QCheckBox("分别导出转换后的独立零件");ol.addWidget(self.separate)
         self.save_btn=self._button("一键转换并导出",self.save_result,ol);self.save_btn.setObjectName("primary")
         self.save_btn.setToolTip("已有匹配的转换结果时直接保存；否则自动转换并导出。模型文件直接写入所选目录。")
@@ -248,7 +316,7 @@ class Window(W.QMainWindow):
         self.status=W.QLabel("就绪");self.status.setMinimumWidth(300);status.addWidget(self.status,1)
         self.progress=W.QProgressBar();self.progress.setRange(0,100);self.progress.setMinimumWidth(250);status.addWidget(self.progress)
         self.duration=W.QLabel("0.0 s");status.addWidget(self.duration)
-        self._controls=[self.open_btn,self.folder_btn,self.clear_btn,self.convert_btn,self.save_btn,self.quick_export_btn,self.batch_btn,self.tree,
+        self._controls=[self.editable_btn,self.open_btn,self.folder_btn,self.clear_btn,self.convert_btn,self.save_btn,self.quick_export_btn,self.batch_btn,self.tree,
                         group,output,slice_group]
 
     def reconstruction_changed(self):
@@ -264,7 +332,7 @@ class Window(W.QMainWindow):
         else:self.mode.setCurrentIndex(0)
         self.update_flat_base_option()
         self.method_note.setText('输入原本需Surface模式的模型，输出供拓竹奇偶切片。按所选层高重建，保留外皮和筋板截线；保持原Z方向。' if layered else
-            '默认从原始曲面建立连续薄壁，用 Regular 普通模式切片。封闭但无厚度的外皮须指定 Surface 外皮；自动判断会保留普通封闭实体。层高与首层高度在切片器设置；外轮廓约增加半个壁厚。' if self.reconstruction.currentIndex()==1 else '按零件树结构类型执行精确偏移；复杂开放曲面可能需要手动指定。')
+            '导入原始 Surface，旧逐层成品请换回源文件。封闭的零厚度外皮选“Surface 外皮”。外轮廓约增加半个壁厚。拓竹可选 Regular 或 Even-Odd，层高在切片器设置。' if self.reconstruction.currentIndex()==1 else '按零件树结构类型执行精确偏移；复杂开放曲面可能需要手动指定。')
         for row in self.rows:
             combo=self.tree.itemWidget(row,2)
             if combo:
@@ -275,6 +343,10 @@ class Window(W.QMainWindow):
         available=self.reconstruction.currentIndex()==1
         self.flat_base.setVisible(available)
         self.flat_base.setEnabled(available and self.auto_surface.isChecked())
+        self.refine_surface.setVisible(available)
+        self.refine_surface.setEnabled(available and self.auto_surface.isChecked())
+        self.smooth_skin.setVisible(available)
+        self.smooth_skin.setEnabled(available and self.auto_surface.isChecked())
 
     def role_text(self,key):
         if self.reconstruction.currentIndex()==0:
@@ -289,7 +361,9 @@ class Window(W.QMainWindow):
                        reverse_shell_normals=self.reverse_shell.isChecked(),
                        reconstruction=['layered','continuous','manual'][self.reconstruction.currentIndex()],layer_height=self.layer_height.value(),
                        flat_base=self.flat_base.isEnabled() and self.flat_base.isChecked(),
-                       optimize_paths=self.optimize_paths.isChecked())
+                       optimize_paths=self.optimize_paths.isChecked(),
+                       refine_surface=self.refine_surface.isEnabled() and self.refine_surface.isChecked(),
+                       smooth_skin=self.smooth_skin.isEnabled() and self.smooth_skin.isChecked())
 
     def start_job(self,name,args):
         if self.job.running:return
@@ -313,6 +387,19 @@ class Window(W.QMainWindow):
 
     def on_done(self,payload):
         name=self.job_name;self.finished()
+        if name=='editable':
+            self.last_output=payload['path']
+            self.progress.setValue(100)
+            self.status.setText('已生成可编辑项目，尚未验证刀路')
+            self.feedback.setText('请在拓竹中以项目方式打开，并核对切片预览')
+            note='请按项目打开，检查壁线、顶底层、孔位和装配面。'
+            if payload['audit']:
+                a=payload['audit']
+                note+=f"\n已核对 {a['patches']} 个曲面片、{a['material']:,} 个材料点和 {a['air']:,} 个留空点。\n自适应加厚会改变尺寸和重量。窄处未必能排下设定墙数。采样不能保证全部开口畅通。"
+            elif payload['geometry']=='exterior':
+                note+='\n外形试验可能封孔并舍弃独立筋板。'
+            self.report_box.setPlainText('可编辑项目（未验证刀路）\n'+self.last_output+'\n'+note)
+            return
         if name!='load':self.progress.setValue(100);self.status.setText("任务完成")
         if name=="load":
             model,report=payload
@@ -524,6 +611,42 @@ class Window(W.QMainWindow):
     def refresh_verification_label(self):
         self.verify_label.setText(('模板：'+Path(self.verify_template).name) if self.verify_template else '尚未选择模板：请在拓竹中保存含目标打印机、工艺及耗材的完整 3MF 项目。')
 
+    def editable_dialog(self):
+        if not self.models:
+            self.on_error('请先导入原始模型')
+            return
+        if not self.verify_template or not self.verify_executable:self.configure_verification()
+        if not self.verify_template or not self.verify_executable:return
+        d=W.QDialog(self);d.setWindowTitle('拓竹奇偶项目 · 独立导出')
+        layout=W.QFormLayout(d)
+        source=W.QComboBox();source.addItems([m.source for m in self.models])
+        layout.addRow('完整源文件',source)
+        mode=W.QComboBox();mode.addItems(['保筋板与开口 · 自适应加厚（试验）','原拓扑 · 不加厚','仅主外形 · 会舍弃筋板并封孔'])
+        layout.addRow('几何',mode)
+        note=W.QLabel();note.setWordWrap(True);note.setMinimumWidth(340)
+        def geometry_note(index):
+            note.setText(('读取整个源文件，忽略主窗口的勾选和壁厚。\n'+
+                ['保留各曲面，边缘与窄缝附近收薄。局部总厚约 0.48 至 2.4 mm，会增加尺寸和重量。窄处可能排不下多墙或填充。请勿重复加厚成品。',
+                 '保留原网格，开放曲面可能无法切片。',
+                 '仅适用于需要封闭主外形的场景。开口可能封闭，独立筋板和附属件可能消失。'][index]+
+                '\n只保存可编辑项目，不自动运行刀路验证。'))
+        mode.currentIndexChanged.connect(geometry_note);geometry_note(0);layout.addRow(note)
+        fields={}
+        for key,title,value,limit in [('wall_loops','墙数',1,20),('top_shell_layers','顶层',0,100),('bottom_shell_layers','底层',0,100),('sparse_infill_density','填充率 %',0,100)]:
+            spin=W.QSpinBox();spin.setRange(int(key=='wall_loops'),limit);spin.setValue(value)
+            fields[key]=spin;layout.addRow(title,spin)
+        width=W.QDoubleSpinBox();width.setRange(.1,2);width.setSingleStep(.01);width.setValue(.45)
+        layout.addRow('内外墙线宽 mm',width)
+        layout.addRow(W.QLabel('顶底最小厚度设为 0，按层数控制。层高沿用模板。请以项目打开并检查预览。'))
+        btn=W.QPushButton('生成可编辑 3MF');btn.clicked.connect(d.accept);layout.addRow(btn)
+        if not d.exec():return
+        values={k:str(v.value()) for k,v in fields.items()}
+        values['sparse_infill_density']+='%'
+        values.update(top_shell_thickness='0',bottom_shell_thickness='0',outer_wall_line_width=str(width.value()),inner_wall_line_width=str(width.value()))
+        self.start_job('editable',dict(config=dict(executable=self.verify_executable,template=self.verify_template),
+            folder=self.output_path.text(),path=source.currentText(),settings=values,
+            geometry=['guard','original','exterior'][mode.currentIndex()]))
+
     def configure_verification(self):
         executable,_=W.QFileDialog.getOpenFileName(self,'选择拓竹切片器程序',self.verify_executable,'所有文件 (*)')
         if not executable:return
@@ -580,12 +703,18 @@ class Window(W.QMainWindow):
                     cached=(part.mesh,points);self._edge_cache[id(part.mesh)]=cached
                 if len(cached[1]):error_lines.append(cached[1])
         for rgba,meshes in groups.items():
+            if style==0:
+                item=gl.GLMeshItem(meshdata=SkinPreview(meshes),color=rgba,
+                                   smooth=True,shader=SKIN_SHADER)
+                if rgba[3]<1:item.setGLOptions('translucent')
+                view.addItem(item)
+                continue
             vertices=[];faces=[];offset=0
             for mesh in meshes:
                 vertices.append(mesh.vertices);faces.append(mesh.faces+offset);offset+=len(mesh.vertices)
             item=gl.GLMeshItem(vertexes=np.asarray(np.vstack(vertices),dtype=np.float32),
                                faces=np.asarray(np.vstack(faces),dtype=np.uint32),color=rgba,
-                               smooth=False,shader='shaded',drawFaces=style!=2,drawEdges=style in (1,2),edgeColor=(.2,.32,.45,.8))
+                               smooth=False,shader=SKIN_SHADER,drawFaces=style!=2,drawEdges=style in (1,2),edgeColor=(.2,.32,.45,.8))
             if rgba[3]<1:item.setGLOptions('translucent')
             view.addItem(item)
         if error_triangles:
@@ -717,7 +846,7 @@ class Window(W.QMainWindow):
         return dialog
 
     def show_help(self):
-        self.report_box.setPlainText('0.3.0：默认连续薄壁 + Regular 普通模式。\n1. 导入原始 STL / 3MF；封闭零厚度外皮选 Surface 外皮，普通实体选保留闭合实体。\n2. 选择拓竹程序和已可正常切片的完整项目模板，确认打印机、耗材、温度和流量正确。模板模型不会复制。\n3. 一键导出会先检查几何，再实际切片和核对所有预期非空层的材料边界采样；失败不发布成品。\n4. 验证采用 Arachne、当前切片模式、固定层高、无底筏、零 XY/象脚补偿和直线刀路。层高、温度、流量沿用模板。换机型或工艺须重新验证。\n5. 成品仍为纯几何模型；在拓竹中使用同一模板和设置。验证不是连续体积或实物打印证明，细小孔槽仍须人工查看。\n6. 明确取消刀路验证时可仅导出几何，界面将显示未验证。旧逐层方案仍可手动选择，但必须匹配层高、首层高度、Even-Odd 和原 Z 方向。\n7. 输出不覆盖已有文件和原始模型；检查记录保留在窗口，设置卡可手动另存。连续薄壁会使外形增加约半个壁厚。\n许可信息见 README / THIRD_PARTY_NOTICES。')
+        self.report_box.setPlainText('0.3.4：默认连续薄壁 + Regular 普通模式。\n1. 导入原始 STL / 3MF；封闭零厚度外皮选 Surface 外皮，普通实体选保留闭合实体。\n2. 选择拓竹程序和已可正常切片的完整项目模板，确认打印机、耗材、温度和流量正确。模板模型不会复制。\n3. 一键导出会先检查几何，再实际切片和核对所有预期非空层的材料边界采样；失败不发布成品。\n4. 验证采用 Arachne、当前切片模式、固定层高、无底筏、零 XY/象脚补偿和直线刀路。层高、温度、流量沿用模板。换机型或工艺须重新验证。\n5. 成品仍为纯几何模型；在拓竹中使用同一模板和设置。验证不是连续体积或实物打印证明，细小孔槽仍须人工查看。\n6. 明确取消刀路验证时可仅导出几何，界面将显示未验证。旧逐层方案仍可手动选择，但必须匹配层高、首层高度、Even-Odd 和原 Z 方向。\n7. 输出不覆盖已有文件和原始模型；检查记录保留在窗口，设置卡可手动另存。连续薄壁会使外形增加约半个壁厚。\n许可信息见 README / THIRD_PARTY_NOTICES。')
 
     def closeEvent(self,event):
         if self.job.running:

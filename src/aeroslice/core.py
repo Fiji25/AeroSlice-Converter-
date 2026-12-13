@@ -77,6 +77,8 @@ class Options:
     layer_height: float = .2
     flat_base: bool = False
     optimize_paths: bool = True
+    refine_surface: bool = True
+    smooth_skin: bool = True
 
     def validate(self):
         if self.reconstruction not in ('continuous','layered','manual'):

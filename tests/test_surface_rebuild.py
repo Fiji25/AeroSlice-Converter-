@@ -109,3 +109,87 @@ def test_flat_base_skips_a_surface_without_a_closed_bottom_rim():
                          Options(mode='even-odd',flat_base=True,section_count=1))
     assert result.report['reconstruction'][0]['flat_base_z_mm'] is None
     assert result.model.mesh.bounds[0,2]<source.bounds[0,2]
+
+
+def test_refine_corrects_both_sides_of_a_sloping_skin_without_rounding_lips():
+    from aeroslice.ready import _refine_offset
+    # A thin plate with an intentional ripple on each side and sharp perimeter.
+    source = sheet(4, 4)
+    plate = trimesh.creation.box(extents=[.45, 4, 4])
+    plate.apply_translation([0, 0, 2])
+    plate = plate.subdivide()
+    mid = (np.abs(plate.vertices[:,0]) > .2) & (plate.vertices[:,1] == 0) & (plate.vertices[:,2] == 2)
+    plate.vertices[mid,0] += .012
+    rotation = trimesh.transformations.rotation_matrix(.45,[0,1,0])
+    for obj in (source,plate):
+        obj.apply_transform(rotation)
+    original = plate.vertices.copy()
+    result, stats = _refine_offset(plate,_native(source),.45,.1,Context())
+    assert stats['moved'] == 2 and stats['max_move_mm'] <= stats['limit_mm']
+    np.testing.assert_array_equal(result.vertices[~mid], original[~mid])
+    np.testing.assert_allclose(abs(result.vertices[mid] @ rotation[:3,0]), .225, atol=1e-6)
+    np.testing.assert_array_equal(plate.vertices, original)
+    assert result.is_volume
+
+
+@pytest.mark.parametrize('mode',['regular','even-odd'])
+def test_refined_curved_skin_is_hollow_and_not_bound_to_print_layers(mode):
+    from aeroslice.fixtures import wing
+    source = wing(12, 4, 32, caps=False)
+    source.vertices[:,0] += source.vertices[:,2]*.3
+    model = Model([Part('skin',source,role='surface')])
+    result = convert_ready(model, Options(mode=mode,flat_base=True,section_count=1))
+    record = result.report['reconstruction'][0]
+    assert record['surface_refinement']['moved'] > 0
+    assert record['source_points_outside'] == 0
+    assert result.model.mesh.is_volume and not result.model.mesh.contains([[4,0,2]])[0]
+    assert result.model.mesh.bounds[0,2] == pytest.approx(0)
+    assert 'layered_requirements' not in result.model.metadata
+    assert result.report['mode'] == mode
+
+
+def test_surface_fit_preserves_vertex_compensating_for_face_interior():
+    from aeroslice.ready import _refine_offset
+    # The centre already lies farther from the source than the target offset,
+    # but all surrounding corners are too close. Moving the centre inward
+    # would make the undersized wall even thinner across most of these faces.
+    source = sheet(4, 4)
+    plate = trimesh.creation.box(extents=[.41, 4, 4])
+    plate.apply_translation([0, 0, 2])
+    plate = plate.subdivide()
+    mid = (plate.vertices[:,0] > .2) & (plate.vertices[:,1] == 0) & (plate.vertices[:,2] == 2)
+    assert mid.sum() == 1
+    plate.vertices[mid,0] = .228
+    result, _ = _refine_offset(plate,_native(source),.45,.1,Context())
+    np.testing.assert_array_equal(result.vertices[mid], plate.vertices[mid])
+
+
+def test_skin_fairing_damps_ripples_without_moving_rim_or_sharpening_plate():
+    from aeroslice.ready import _fair_skin
+    source = sheet(4,4)
+    plate = trimesh.creation.box(extents=[.45,4,4])
+    plate.apply_translation([0,0,2])
+    for _ in range(3):
+        plate = plate.subdivide()
+    before = plate.vertices.copy()
+    x,y,z = before.T
+    inside = (x>.2) & (np.abs(y)<1.1) & (np.abs(z-2)<1.1)
+    plate.vertices[inside,0] += .007*np.cos(np.pi*(y[inside]+z[inside])*2)
+    digest = mesh_digest(plate)
+    result, stats = _fair_skin(plate,_native(source),.45,.1,Context())
+    assert stats['moved'] > 0 and stats['max_move_mm'] <= .01126
+    assert np.std(result.vertices[inside,0]) < .4*np.std(plate.vertices[inside,0])
+    rim = (np.abs(y)==2)|(z==0)|(z==4)
+    np.testing.assert_array_equal(result.vertices[rim],before[rim])
+    assert result.is_volume and mesh_digest(plate)==digest
+
+
+def test_preview_keeps_a_box_corner_sharp_and_does_not_edit_mesh():
+    from aeroslice.gui import SkinPreview
+    mesh = trimesh.creation.box()
+    digest = mesh_digest(mesh)
+    preview = SkinPreview([mesh])
+    normals = preview.vertexNormals(indexed='faces')
+    assert np.isfinite(normals).all()
+    np.testing.assert_allclose(normals,np.repeat(mesh.face_normals[:,None],3,axis=1))
+    assert mesh_digest(mesh)==digest

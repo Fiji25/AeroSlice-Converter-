@@ -39,6 +39,8 @@ def parser():
         gate.add_argument('--geometry-only',action='store_true',help='明确仅导出几何，不声称已验证刀路')
         c.add_argument('--slicer-exe',type=Path,help='拓竹切片器程序；与 --verify-template 配合使用')
         c.add_argument('--no-optimize-paths',action='store_true',help='连续薄壁：使用旧曲面提取方式做对照')
+        c.add_argument('--no-refine-surface',action='store_true',help='关闭连续双侧薄壁的原始曲面贴合，便于对照')
+        c.add_argument('--no-smooth-skin',action='store_true',help='关闭精细平顺，恢复 0.3.0 曲面贴合版网格处理')
         c.add_argument("--thickness",type=float,default=.45)
         c.add_argument("--tolerance",type=float,default=1e-6)
         c.add_argument("--format",choices=["stl","3mf"],default="3mf")
@@ -94,6 +96,8 @@ def main(argv=None):
             options.reconstruction=args.reconstruction;options.layer_height=args.layer_height
             options.flat_base=args.flat_base
             options.optimize_paths=not args.no_optimize_paths
+            options.refine_surface=not args.no_refine_surface
+            options.smooth_skin=not args.no_smooth_skin
             options.reverse_shell_normals=args.reverse_shell_normals
             roles=json.loads(args.roles.read_text(encoding="utf-8")) if args.roles else None
             verification=None

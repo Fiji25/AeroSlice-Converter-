@@ -56,7 +56,7 @@ def validate_config(config):
     return exe, template, settings
 
 
-def make_project(model_path, project_path, settings, mode, layer_bound=None, ctx=None):
+def make_project(model_path, project_path, settings, mode, layer_bound=None, ctx=None, editable=None):
     """Use serialized output geometry, a fresh object, and one build instance."""
     ctx = ctx or Context()
     model = load_model(model_path, ctx, max_faces=3_000_000, split=False)
@@ -75,7 +75,7 @@ def make_project(model_path, project_path, settings, mode, layer_bound=None, ctx
     local = mesh.copy()
     position = mesh.bounds.mean(0)
     local.apply_translation(-position)
-    export_model(Model([Part('AeroSlice validation', local)]), project_path, ctx=ctx)
+    export_model(Model([Part(editable or 'AeroSlice validation', local)]), project_path, ctx=ctx)
     with zipfile.ZipFile(project_path) as archive:
         members = {name:archive.read(name) for name in archive.namelist()}
     # Native projects distinguish the build object from its mesh part. This avoids
@@ -87,7 +87,8 @@ def make_project(model_path, project_path, settings, mode, layer_bound=None, ctx
     # Bambu gates project preset loading on this template marker (bbs_3mf.cpp).
     # Retain it for compatibility and identify the geometry generator separately.
     ET.SubElement(root, f'{{{CORE}}}metadata', name='Application').text=settings.get('_template_application','BambuStudio-02.00.00.00')
-    ET.SubElement(root, f'{{{CORE}}}metadata', name='AeroSlice:Generator').text='AeroSlice Converter 0.3.0 validation from template'
+    from . import __version__
+    ET.SubElement(root, f'{{{CORE}}}metadata', name='AeroSlice:Generator').text=f'AeroSlice Converter {__version__} validation from template'
     ET.SubElement(root, f'{{{CORE}}}metadata', name='BambuStudio:3mfVersion').text='1'
     resources = ET.SubElement(root,f'{{{CORE}}}resources')
     obj = ET.SubElement(resources,f'{{{CORE}}}object',id='2',type='model')
@@ -100,7 +101,8 @@ def make_project(model_path, project_path, settings, mode, layer_bound=None, ctx
     members['3D/_rels/3dmodel.model.rels'] = b'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/Objects/object_1.model" Id="rel1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'
     settings = dict(settings)
     settings.pop('_template_application',None)
-    settings.update(slicing_mode='regular' if mode == 'regular' else 'even_odd',
+    settings.update(slicing_mode='regular' if mode == 'regular' else 'even_odd')
+    if not editable:settings.update(
                     wall_generator='arachne', enable_arc_fitting='0',
                     xy_contour_compensation='0', xy_hole_compensation='0',
                     elefant_foot_compensation='0', raft_layers='0')
@@ -112,10 +114,10 @@ def make_project(model_path, project_path, settings, mode, layer_bound=None, ctx
         archive.writestr('Metadata/project_settings.config', json.dumps(settings, ensure_ascii=False))
         config = ET.Element('config')
         obj = ET.SubElement(config, 'object', id='2')
-        ET.SubElement(obj, 'metadata', key='name', value='AeroSlice validation')
+        ET.SubElement(obj, 'metadata', key='name', value=editable or 'AeroSlice validation')
         ET.SubElement(obj, 'metadata', key='extruder', value='1')
         part = ET.SubElement(obj, 'part', id='1', subtype='normal_part')
-        ET.SubElement(part, 'metadata', key='name', value='AeroSlice validation')
+        ET.SubElement(part, 'metadata', key='name', value=editable or 'AeroSlice validation')
         plate = ET.SubElement(config, 'plate')
         ET.SubElement(plate, 'metadata', key='plater_id', value='1')
         archive.writestr('Metadata/model_settings.config', ET.tostring(config, encoding='utf-8', xml_declaration=True))
@@ -207,10 +209,40 @@ def read_model_paths(path, ctx=None, max_moves=5_000_000, tool_offsets=None):
     return layers
 
 
+_MAX_BOUNDARY_SAMPLES = 30_000_000
+_BOUNDARY_CHUNK_SIZE = 2048
+
+
+def _boundary_sample_counts(segments, spacing, remaining):
+    """Check the budget before allocating any boundary sample coordinates."""
+    counts = np.maximum(1, np.ceil(np.linalg.norm(segments[:, 1]-segments[:, 0], axis=1)/spacing))
+    if not np.isfinite(counts).all() or counts.sum() > remaining:
+        raise GeometryError('边界采样超过完整验证预算')
+    return counts.astype(np.int64)
+
+
+def _boundary_samples(segments, counts, ctx):
+    """Preserve the original start-inclusive, end-exclusive sampling lattice."""
+    ends = np.cumsum(counts)
+    starts = ends-counts
+    for low in range(0, int(ends[-1]), _BOUNDARY_CHUNK_SIZE):
+        ctx.check()
+        indices = np.arange(low, min(low+_BOUNDARY_CHUNK_SIZE, int(ends[-1])))
+        owners = np.searchsorted(ends, indices, side='right')
+        delta = segments[owners, 1]-segments[owners, 0]
+        yield segments[owners, 0]+delta*(indices-starts[owners])[:, None]/counts[owners, None]
+
+
 def boundary_coverage(mesh, layers, first_height, layer_height, ctx=None, spacing=.2, tolerance=.1):
     """Sample every material boundary in every expected nonempty slice plane."""
     import shapely
     ctx = ctx or Context()
+    ctx.check()
+    if (not all(math.isfinite(v) and v > 0 for v in (first_height, layer_height, spacing))
+            or not math.isfinite(tolerance) or tolerance < 0):
+        raise GeometryError('刀路层高和采样间距必须为有限正数，容差必须为有限非负数')
+    if not layers:
+        raise GeometryError('没有可检查的模型挤出路径')
     max_z = float(mesh.bounds[1,2])
     count = 1 + max(0, int(math.ceil((max_z-first_height-layer_height/2-1e-6)/layer_height)))
     if count > 10000: raise GeometryError('层数超过完整验证预算')
@@ -225,27 +257,29 @@ def boundary_coverage(mesh, layers, first_height, layer_height, ctx=None, spacin
         sample_z = plane_z-1e-5
         segments = trimesh.intersections.mesh_plane(mesh, [0,0,1], [0,0,sample_z], cached_dots=vertex_z-sample_z)[:,:,:2]
         if not len(segments): continue
-        points = []
-        for start, end in segments:
-            n = max(1, int(np.ceil(np.linalg.norm(end-start)/spacing)))
-            points.append(start + (end-start)*np.arange(n)[:,None]/n)
-        xy = np.concatenate(points)
-        total += len(xy)
-        if total > 30_000_000: raise GeometryError('边界采样超过完整验证预算')
+        counts = _boundary_sample_counts(segments, spacing, _MAX_BOUNDARY_SAMPLES-total)
+        sample_count = int(counts.sum())
+        total += sample_count
         key = min(layers, key=lambda z: abs(z-print_z))
         paths = layers[key] if abs(key-print_z) < .002 else []
-        covered = np.zeros(len(xy), dtype=bool)
+        missing = sample_count
         if len(paths):
             paths = np.asarray(paths)
             lines = shapely.linestrings(paths[:,:4].reshape(-1,2,2))
-            query_points = shapely.points(xy)
-            pairs = shapely.STRtree(lines).query(query_points, predicate='dwithin', distance=paths[:,4].max()/2+tolerance)
-            if pairs.size:
-                distance = shapely.distance(query_points[pairs[0]], lines[pairs[1]])
-                hit = distance <= paths[pairs[1],4]/2+tolerance
-                covered[pairs[0,hit]] = True
-        missing = int((~covered).sum()); missed += missing
-        records.append(dict(z_mm=round(float(print_z),5), samples=len(xy), missing=missing, extrusion_moves=len(paths)))
+            tree = shapely.STRtree(lines)
+            radius = paths[:,4].max()/2+tolerance
+            missing = 0
+            for xy in _boundary_samples(segments, counts, ctx):
+                query_points = shapely.points(xy)
+                covered = np.zeros(len(xy), dtype=bool)
+                pairs = tree.query(query_points, predicate='dwithin', distance=radius)
+                if pairs.size:
+                    distance = shapely.distance(query_points[pairs[0]], lines[pairs[1]])
+                    hit = distance <= paths[pairs[1],4]/2+tolerance
+                    covered[pairs[0,hit]] = True
+                missing += int((~covered).sum())
+        missed += missing
+        records.append(dict(z_mm=round(float(print_z),5), samples=sample_count, missing=missing, extrusion_moves=len(paths)))
     if not total: raise GeometryError('没有可检查的模型截面')
     return dict(status='passed' if missed == 0 else 'failed',
                 expected_nonempty_layers=len(records), checked_samples=total, missing_samples=missed,

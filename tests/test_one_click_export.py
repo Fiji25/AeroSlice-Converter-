@@ -108,6 +108,8 @@ def test_convert_then_export_reuses_result_and_output_preferences(converted_wind
     lambda w:w.layer_height.setValue(.25),
     lambda w:w.reconstruction.setCurrentIndex(0),
     lambda w:w.optimize_paths.setChecked(False),
+    lambda w:w.refine_surface.setChecked(False),
+    lambda w:w.smooth_skin.setChecked(False),
     lambda w:w.precision.setCurrentIndex(1),
     lambda w:w.merge.setChecked(False),
     lambda w:w.surface_resolution.setValue(.12),

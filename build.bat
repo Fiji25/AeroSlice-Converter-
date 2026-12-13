@@ -15,5 +15,5 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --distpath dist_verified AeroSliceConverter.spec
 if errorlevel 1 exit /b 1
-echo Output: %CD%\dist_verified\AeroSliceConverter_0.3.0\AeroSliceConverter.exe
+echo Output: %CD%\dist_verified\AeroSliceConverter_0.3.4\AeroSliceConverter.exe
 endlocal

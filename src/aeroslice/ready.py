@@ -47,10 +47,11 @@ def _clean_surface(mesh):
 def _voxel_size(area,thickness,resolution):
     voxel=min(resolution,thickness/4)
     required=np.sqrt(area/10_000_000)
-    # Allow a small, reported precision adjustment when a larger aircraft part
-    # only slightly exceeds the working-grid budget. Never exceed t/4.
-    if voxel<required<=min(voxel*1.1,thickness/4):
-        voxel=float(np.ceil(required*10000)/10000)
+    # Prefer four grid cells across the wall. For oversized parts keep at
+    # least three, bounded by the requested resolution and the grid budget.
+    adjusted=float(np.ceil(required*10000)/10000)
+    if voxel<required and adjusted<=min(resolution*1.5,thickness/3,.2):
+        voxel=adjusted
     if voxel<.02 or area/voxel**2>10_000_000:
         raise GeometryError('该壁厚/精度会产生过大的重建网格，请提高曲面重建精度数值或增加壁厚')
     return voxel
@@ -60,6 +61,15 @@ def _repair_generated_surface(mesh,ctx):
     """Replace only local self-intersecting patches on the generated solid."""
     from meshlib import mrmeshpy as mm
     pairs=mm.findSelfCollidingTriangles(mm.MeshPart(mesh));initial=len(pairs)
+    for steps in (8,16,24):
+        if not len(pairs):break
+        settings=mm.SelfIntersections.Settings()
+        settings.method=mm.FixSelfIntersectionMethod.Relax
+        settings.relaxIterations=steps
+        settings.maxExpand=1
+        mm.localFixSelfIntersections(mesh,settings);ctx.check()
+        pairs=mm.findSelfCollidingTriangles(mm.MeshPart(mesh))
+        ctx.check(71,f'局部平顺后余下 {len(pairs)} 对交叠')
     for expand in (3,4):
         if not len(pairs):break
         ctx.check(71,f'修复生成薄壁的局部交叠：{len(pairs)} 对')
@@ -136,12 +146,176 @@ def _restore_flat_base(source, solid, ctx):
     return result, z_base
 
 
-def _rebuild(mesh,thickness,resolution,ctx,*,flat_base=False,optimize_paths=True):
+def _refine_offset(solid, source_native, thickness, voxel, ctx):
+    """Correct distance-field ripples without averaging across creases or ribs."""
+    from meshlib import mrmeshpy as mm
+    source_part = mm.MeshPart(source_native)
+    vertices = np.asarray(solid.vertices)
+    faces = np.asarray(solid.faces)
+    half = thickness / 2
+    limit = min(voxel * .25, thickness * .05)
+    candidate = vertices.copy()
+    directions = np.zeros_like(vertices)
+    for i, point in enumerate(vertices):
+        if i % 2048 == 0:
+            ctx.check(71, f'贴合原始曲面 {i:,}/{len(vertices):,}')
+        hit = mm.findProjection(mm.Vector3f(*point), source_part)
+        q = hit.proj.point
+        directions[i] = point - (q.x, q.y, q.z)
+    distances = np.linalg.norm(directions, axis=1)
+    directions /= np.maximum(distances, 1e-12)[:, None]
+    # Require every incident face to agree with the source offset direction.
+    # This locks sharp lips, junctions and ambiguous nearest-surface switches.
+    locked = np.abs(distances - half) > limit
+    normals = solid.face_normals
+    for column in faces.T:
+        alignment = np.einsum('ij,ij->i', normals, directions[column])
+        locked[column[alignment < np.cos(np.deg2rad(15))]] = True
+    # A decimated vertex can compensate for chord error across a long face.
+    # Fit a normal correction with three interior quadrature points per face.
+    # Restrict the correction to the interval from the vertex to its ideal
+    # offset, so fitting the interior cannot amplify a vertex's own error.
+    target = half - distances
+    active = (~locked) & (np.abs(target) > 1e-6)
+    touched = np.flatnonzero(active[faces].any(axis=1))
+    numerator = np.zeros(len(vertices))
+    denominator = np.zeros(len(vertices))
+    weights = np.full((3, 3), 1/6) + np.eye(3) * .5
+    for start in range(0, len(touched), 4096):
+        ctx.check(71, f'核对曲面内部 {start:,}/{len(touched):,}')
+        ids = touched[start:start+4096]
+        corners = faces[ids]
+        probes = weights @ vertices[corners]
+        errors = half - np.sqrt(np.fromiter(
+            (mm.findProjection(mm.Vector3f(*p), source_part).distSq
+             for p in probes.reshape(-1, 3)), dtype=float)).reshape(-1, 3)
+        area = solid.area_faces[ids, None]
+        np.add.at(numerator, corners, area * (errors @ weights))
+        np.add.at(denominator, corners, area * ((active[corners] @ weights) @ weights))
+    fit = numerator / np.maximum(denominator, 1e-20)
+    step = np.clip(fit, np.minimum(0, target), np.maximum(0, target))
+    free = active & (np.abs(step) > 1e-6)
+    candidate[free] = (vertices[free] + directions[free] * step[free,None]).astype(np.float32)
+    # Protect skinny triangles too. Reverting one face may affect a neighbour.
+    for _ in range(5):
+        ctx.check()
+        a, b, c = (candidate[column] for column in faces.T)
+        cross = np.cross(b-a, c-a)
+        projected = np.einsum('ij,ij->i', cross, normals)
+        bad = ((projected < solid.area_faces) |
+               (projected < np.linalg.norm(cross, axis=1) * .985))
+        if not bad.any():
+            break
+        candidate[faces[bad]] = vertices[faces[bad]]
+    else:
+        return solid, dict(moved=0, reason='局部三角面变化过大，保留原始重建')
+    movement = np.linalg.norm(candidate - vertices, axis=1)
+    moved = int(np.count_nonzero(movement))
+    if not moved:
+        return solid, dict(moved=0, reason='无须调整或属于受保护区域')
+    result = trimesh.Trimesh(candidate, faces, process=False)
+    if (movement.max() > limit or not result.is_volume or
+            len(mm.findSelfCollidingTriangles(mm.MeshPart(_native(result))))):
+        return solid, dict(moved=0, reason='贴合后几何检查未通过，保留原始重建')
+    return result, dict(moved=moved, max_move_mm=float(movement.max()), limit_mm=limit)
+
+
+def _fair_skin(solid, source_native, thickness, voxel, ctx):
+    """Damp short-wavelength normal variation, never moving along the skin."""
+    from meshlib import mrmeshpy as mm
+    from scipy.sparse import coo_matrix
+    vertices = np.asarray(solid.vertices)
+    faces = np.asarray(solid.faces)
+    original_normals = solid.face_normals
+    # Angle weighting avoids domination by one large neighbour of a sliver.
+    normals = np.zeros_like(vertices)
+    angles = solid.face_angles
+    for k, col in enumerate(faces.T):
+        np.add.at(normals, col, original_normals * angles[:, k, None])
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+    locked = np.zeros(len(vertices), dtype=bool)
+    for col in faces.T:
+        dot = np.einsum('ij,ij->i', normals[col], original_normals)
+        locked[col[dot < np.cos(np.deg2rad(12))]] = True
+    # A one-ring, inverse-square weighted umbrella operator limits the
+    # influence of long diagonals. Freeze junctions, including their first ring.
+    a = faces.ravel()
+    b = faces[:, [1,2,0]].ravel()
+    weight = 1 / np.maximum(np.sum((vertices[a] - vertices[b])**2, axis=1), (.2*voxel)**2)
+    adjacency = coo_matrix((weight,(a,b)),shape=(len(vertices),)*2).tocsr()
+    adjacency = adjacency + adjacency.T
+    locked |= (adjacency @ locked.astype(float)) > 0
+    norm = np.asarray(adjacency.sum(axis=1)).ravel()
+    locked |= norm == 0
+    delta = np.zeros(len(vertices))
+    limit = min(.12*voxel, .025*thickness)
+    bound = np.full(len(vertices),limit)
+    for k, col in enumerate(faces.T):
+        edge = vertices[faces[:,k-1]] - vertices[faces[:,(k+1)%3]]
+        height = 2*solid.area_faces/np.maximum(np.linalg.norm(edge,axis=1),1e-12)
+        np.minimum.at(bound,col,.03*height)
+    points = vertices.copy()
+    for _ in range(4):
+        ctx.check()
+        lap = (adjacency @ points)/np.maximum(norm[:,None],1e-15) - points
+        delta += .45 * np.einsum('ij,ij->i',lap,normals)
+        delta[locked] = 0
+        delta = np.clip(delta, -bound, bound)
+        points = vertices + delta[:,None] * normals
+    # Stay near the actual source offset. Do not reshape recessed joints.
+    mp = mm.MeshPart(source_native)
+    moved = np.flatnonzero(np.abs(delta)>1e-6)
+    candidate = vertices.copy()
+    for start in range(0,len(moved),4096):
+        ctx.check(71, f'平顺外皮 {start:,}/{len(moved):,}')
+        ids = moved[start:start+4096]
+        proposed = points[ids].astype(np.float32)
+        distance = np.sqrt(np.fromiter((mm.findProjection(mm.Vector3f(*p),mp).distSq
+                                       for p in proposed),dtype=float))
+        keep = np.abs(distance - thickness/2) <= limit
+        candidate[ids[keep]] = proposed[keep]
+    for _ in range(6):
+        ctx.check()
+        p,q,r = (candidate[col] for col in faces.T)
+        cross = np.cross(q-p,r-p)
+        projected = np.einsum('ij,ij->i',cross,original_normals)
+        bad = ((projected < solid.area_faces) |
+               (projected < np.linalg.norm(cross,axis=1)*.995))
+        if not bad.any():
+            break
+        candidate[faces[bad]] = vertices[faces[bad]]
+    else:
+        return solid, dict(moved=0,reason='局部面形变化过大，保留精细网格')
+    movement = np.linalg.norm(candidate - vertices, axis=1)
+    count = int(np.count_nonzero(movement))
+    if not count:
+        return solid, dict(moved=0,reason='无可平顺区域')
+    result = trimesh.Trimesh(candidate,faces,process=False)
+    if (movement.max() > limit+1e-5 or not result.is_volume or
+            len(mm.findSelfCollidingTriangles(mm.MeshPart(_native(result))))):
+        return solid, dict(moved=0,reason='局部平顺未通过几何检查，保留精细网格')
+    return result, dict(moved=count, max_move_mm=float(movement.max()), limit_mm=limit)
+
+
+def _rebuild(mesh,thickness,resolution,ctx,*,flat_base=False,optimize_paths=True,refine_surface=True,smooth_skin=True):
     from meshlib import mrmeshpy as mm,mrmeshnumpy as mn
     source,duplicates=_clean_surface(mesh)
     voxel=_voxel_size(source.area,thickness,resolution)
     if voxel>resolution:ctx.check(0,f'模型较大，重建精度自适应为{voxel:.4f} mm')
-    native=_native(source)
+    try:
+        native=_native(source)
+    except GeometryError:
+        # Unsigned distance only needs the triangles. Separate their indices
+        # where non-manifold connectivity would discard some source faces.
+        coords = np.array(source.triangles, dtype=np.float32).reshape(-1, 3)
+        indices = np.arange(len(coords), dtype=np.int32).reshape(-1, 3)
+        native = mn.meshFromFacesVerts(indices, coords)
+        if native.topology.numValidFaces() != len(source.faces):
+            raise
+        restored = mn.getNumpyVerts(native)[mn.getNumpyFaces(native.topology)]
+        if not np.array_equal(restored, coords.reshape(-1, 3, 3)):
+            raise GeometryError('源三角面坐标核对失败')
+        ctx.check(0, '按完整三角面坐标计算无符号距离')
     params=mm.OffsetParameters();params.voxelSize=voxel
     params.signDetectionMode=mm.SignDetectionMode.Unsigned
     params.callBack=_callback(ctx.scaled(0,25))
@@ -153,11 +327,18 @@ def _rebuild(mesh,thickness,resolution,ctx,*,flat_base=False,optimize_paths=True
     # First reduce the dense distance grid conservatively. An aggressive single
     # collapse pass can fold tiny cells at intersecting walls.
     first=mm.DecimateSettings();first.maxError=min(.015,voxel*.15,thickness*.04);first.packMesh=True
+    if smooth_skin:
+        first.maxError *= .65
     first.progressCallback=_callback(ctx.scaled(25,55))
     mm.decimateMesh(out,first);ctx.check()
     settings=mm.DecimateSettings();settings.maxError=min(.03,voxel*.3,thickness*.08)
     settings.stabilizer=.00001;settings.maxTriangleAspectRatio=40
     settings.maxAngleChange=.2;settings.minFacesInPart=12;settings.packMesh=True
+    if smooth_skin:
+        settings.maxError *= .55
+        settings.maxAngleChange = .12
+        settings.maxTriangleAspectRatio = 16
+        settings.stabilizer = .00008
     settings.progressCallback=_callback(ctx.scaled(55,70))
     mm.decimateMesh(out,settings);ctx.check()
     # Larger parts can retain many tiny cells after the first two passes. Apply
@@ -187,6 +368,16 @@ def _rebuild(mesh,thickness,resolution,ctx,*,flat_base=False,optimize_paths=True
     repaired_pairs=_repair_generated_surface(out,ctx)
     mesh_out=trimesh.Trimesh(np.array(mn.getNumpyVerts(out),copy=True),
                              np.array(mn.getNumpyFaces(out.topology),copy=True),process=False)
+    refinement = None
+    if refine_surface:
+        mesh_out, refinement = _refine_offset(mesh_out, native, thickness, voxel, ctx)
+        if refinement['moved']:
+            out = _native(mesh_out)
+    fairing = None
+    if smooth_skin:
+        mesh_out, fairing = _fair_skin(mesh_out, native, thickness, voxel, ctx)
+        if fairing['moved']:
+            out = _native(mesh_out)
     flat_base_z=None
     if flat_base:
         mesh_out,flat_base_z=_restore_flat_base(source,mesh_out,ctx)
@@ -223,7 +414,7 @@ def _rebuild(mesh,thickness,resolution,ctx,*,flat_base=False,optimize_paths=True
     if abs(mesh_out.volume)>source.area*thickness*1.5:
         raise GeometryError('实体体积异常增大，拒绝导出可能实心化的模型')
     return mesh_out,dict(voxel_mm=voxel,requested_resolution_mm=resolution,precision_adjusted=bool(voxel>resolution),decimation_error_mm=settings.maxError,
-        flat_base_z_mm=flat_base_z,
+        flat_base_z_mm=flat_base_z, surface_refinement=refinement, skin_fairing=fairing,
         surface_extraction='marching_cubes' if optimize_paths else 'dual_marching_cubes',
         duplicate_source_faces_removed=duplicates,generated_zero_volume_faces_removed=removed_null,
         generated_intersection_pairs_relaxed=relaxed_pairs,
@@ -279,6 +470,17 @@ def _certify(source,output,options,ctx,started,method,records,hashes):
                 actions.append(f"{record['name']} 已保留原始平底，Z={z:.5f} mm")
     if records and options.optimize_paths:
         actions.append('按距离场直接提取连续薄壁，再执行受限减面及完整几何检查')
+    for record in records:
+        fair = record.get('skin_fairing')
+        if fair:
+            detail = (f"调整 {fair['moved']:,} 个顶点，最大位移 {fair['max_move_mm']:.5f} mm"
+                      if fair['moved'] else fair['reason'])
+            actions.append(f"{record['name']} 精细平顺 · {detail}")
+        fit = record.get('surface_refinement')
+        if fit:
+            detail = (f"调整 {fit['moved']:,} 个顶点，最大位移 {fit['max_move_mm']:.5f} mm"
+                      if fit['moved'] else fit['reason'])
+            actions.append(f"{record['name']} 曲面贴合 · {detail}")
     return Conversion(output,dict(mode=options.mode,method=method,thickness_mm=options.thickness,
         options=options.__dict__,status='geometry_passed',before=before,after=after,comparison=comparison,
         actions=actions,issues=[],reconstruction=records,even_odd_recommended=options.mode=='even-odd',
@@ -330,7 +532,8 @@ def convert_ready(model,options=None,ctx=None,auto_surface=True,resolution=.1):
         if not surfaces:continue
         joined=trimesh.util.concatenate([p.mesh for p in surfaces])
         result,record=_rebuild(joined,options.thickness,resolution,ctx.scaled(int(75*i/len(groups)),int(75*(i+1)/len(groups))),
-                               flat_base=options.flat_base,optimize_paths=options.optimize_paths)
+                               flat_base=options.flat_base,optimize_paths=options.optimize_paths,
+                               refine_surface=options.refine_surface,smooth_skin=options.smooth_skin)
         record.update(name=surfaces[0].name,group=group,source_parts=[p.name for p in surfaces])
         records.append(record);out.append(Part(surfaces[0].name+' [薄壁成品]',result,group,'solid'))
     method='unsigned_distance_thinwall' if records else 'preserved_closed_mesh'

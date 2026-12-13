@@ -57,6 +57,75 @@ def test_first_layer_height_can_differ():
     assert report['status']=='passed' and report['expected_nonempty_layers']==2
 
 
+def test_boundary_chunks_preserve_sampling_points_and_limit_memory(monkeypatch):
+    import aeroslice.verification as verification
+    monkeypatch.setattr(verification, '_BOUNDARY_CHUNK_SIZE', 7)
+    segments = np.array([[[0., 0.], [2.1, 0.]], [[2.1, 0.], [2.1, 1.]],
+                         [[2.1, 1.], [2.1, 1.]]])
+    counts = verification._boundary_sample_counts(segments, .2, 100)
+    expected = np.concatenate([start+(end-start)*np.arange(n)[:, None]/n
+                               for (start, end), n in zip(segments, counts)])
+    chunks = list(verification._boundary_samples(segments, counts, Context()))
+    assert all(len(chunk) <= 7 for chunk in chunks)
+    np.testing.assert_array_equal(np.concatenate(chunks), expected)
+
+
+def test_chunked_coverage_keeps_variable_width_decisions(monkeypatch):
+    import aeroslice.verification as verification
+    mesh = trimesh.creation.box(extents=[10, 10, .4])
+    mesh.apply_translation([0, 0, .2])
+    paths = {**paths_square(10, .2), **paths_square(10, .4)}
+    paths[.2][0][1] -= .5
+    paths[.2][0][3] -= .5
+    paths[.2][0][4] = 1.2
+    paths[.4][0][1] -= .5
+    paths[.4][0][3] -= .5
+    expected = boundary_coverage(mesh, paths, .2, .2)
+    assert expected['layers'][0]['missing'] == 0
+    assert expected['layers'][1]['missing'] > 0
+    monkeypatch.setattr(verification, '_BOUNDARY_CHUNK_SIZE', 7)
+    assert boundary_coverage(mesh, paths, .2, .2) == expected
+
+
+def test_boundary_budget_rejected_before_sampling(monkeypatch):
+    import aeroslice.verification as verification
+    mesh = trimesh.creation.box(extents=[10, 10, .2])
+    mesh.apply_translation([0, 0, .1])
+    monkeypatch.setattr(verification, '_MAX_BOUNDARY_SAMPLES', 10)
+    def forbidden(*args):
+        pytest.fail('over-budget samples must not be allocated')
+    monkeypatch.setattr(verification, '_boundary_samples', forbidden)
+    with pytest.raises(GeometryError, match='预算'):
+        boundary_coverage(mesh, paths_square(10, .2), .2, .2)
+
+
+def test_boundary_sampling_can_be_cancelled_inside_a_layer(monkeypatch):
+    import aeroslice.verification as verification
+    monkeypatch.setattr(verification, '_BOUNDARY_CHUNK_SIZE', 2)
+    ctx = Context()
+    segments = np.array([[[0., 0.], [10., 0.]]])
+    counts = verification._boundary_sample_counts(segments, .2, 100)
+    chunks = verification._boundary_samples(segments, counts, ctx)
+    next(chunks)
+    ctx.cancel.set()
+    with pytest.raises(Cancelled):
+        next(chunks)
+
+
+@pytest.mark.parametrize('parameter,value', [('first_height', 0), ('layer_height', float('nan')),
+    ('spacing', 0), ('spacing', float('inf')), ('tolerance', -1)])
+def test_boundary_invalid_settings_raise_geometry_error(parameter, value):
+    values = dict(first_height=.2, layer_height=.2, spacing=.2, tolerance=.1)
+    values[parameter] = value
+    with pytest.raises(GeometryError):
+        boundary_coverage(trimesh.creation.box(), paths_square(1, .2), **values)
+
+
+def test_boundary_empty_paths_raise_geometry_error():
+    with pytest.raises(GeometryError, match='挤出路径'):
+        boundary_coverage(trimesh.creation.box(), {}, .2, .2)
+
+
 def test_failed_validation_publishes_nothing_and_preserves_existing(tmp_path,monkeypatch):
     result=Conversion(Model([Part('box',trimesh.creation.box())]),{'status':'geometry_passed'})
     original=tmp_path/'existing.stl';original.write_bytes(b'untouched')

@@ -20,4 +20,4 @@ exe=EXE(pyz,a.scripts,[],exclude_binaries=True,name='AeroSliceConverter',console
         debug=False,strip=False,upx=False)
 cli=EXE(pyz,a.scripts,[],exclude_binaries=True,name='AeroSliceCLI',console=True,
         debug=False,strip=False,upx=False)
-coll=COLLECT(exe,cli,a.binaries,a.datas,strip=False,upx=False,name='AeroSliceConverter_0.3.0')
+coll=COLLECT(exe,cli,a.binaries,a.datas,strip=False,upx=False,name='AeroSliceConverter_0.3.4')

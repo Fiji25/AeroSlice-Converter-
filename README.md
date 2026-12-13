@@ -1,142 +1,100 @@
 # AeroSlice Converter
 
-**把依赖 Cura Surface 模式的航模曲面，转换为可供实体切片器处理的 STL / 3MF。**
+**0.3.4 · 实验版**　将航模 Surface 曲面重建为带厚度的网格，导出 STL 或 3MF，供桌面切片器使用。
 
-[下载 0.3.0](https://github.com/Fiji25/AeroSlice-Converter-/releases/tag/v0.3.0) · [更新说明](docs/release_0.3.0.md) · [问题反馈](https://github.com/Fiji25/AeroSlice-Converter-/issues) · [English](#english)
+[推荐切片设置](#推荐切片设置) · [刀路对比](docs/arachne.md) · [源码启动](#源码启动) · [曲面重建说明](docs/surface_fit_zh.md) · [English](#english)
 
-当前版本：**0.3.0 · 实验版本**。默认 **连续薄壁实体 + Regular 普通切片**，旧逐层 Even-Odd 方案仍可手动选择。当前实际刀路验证以 Bambu Studio 为主；不保证所有模型、打印机或切片器均通过。
+## 推荐切片设置
 
-## 下载与启动
+**已重建的 0.45 mm 连续薄壁件，推荐在拓竹 Bambu Studio 中先试 Arachne（A 墙），墙过渡阈值角度 50°、墙最小线宽 80%。** 这组参数适合先检查单道外皮和内部筋板的衔接。在软件中选择连续薄壁后，仍需到切片器里设置墙生成器。
 
-在 [v0.3.0 发布页](https://github.com/Fiji25/AeroSlice-Converter-/releases/tag/v0.3.0) 选择文件：
+1. 将重建件单独放在一个盘内。已有实体薄壁的文件可直接切片，避免重复加厚。
+2. 在拓竹的全局工艺中打开高级选项，进入“质量”，将“墙生成器”改为 **Arachne**。搜索下表中的参数名，按推荐值设置。
+3. 在“强度”里核对墙数、顶底层和填充。检查对象级设置是否覆盖全局工艺。选好切片模式后切片，再查看“线宽”和“接缝”预览。
 
-| 文件 | 用途 |
+| Bambu Studio 参数 | 推荐起点 |
 | --- | --- |
-| `AeroSliceConverter_0.3.0_Windows_x64.zip` | Windows 桌面程序，完整解压即可运行，无需另装 Python |
-| `AeroSliceConverter_0.3.0_Source.zip` | 本版源码、测试及构建文件；不含航模或用户项目模板 |
-| `AeroSliceConverter_0.3.0_SHA256SUMS.txt` | 下载文件的 SHA-256 校验值 |
+| 墙生成器 | **Arachne** |
+| 墙过渡阈值角度 | **50°** |
+| 墙最小线宽 | **80%** |
+| 墙过渡长度 / 墙过渡过滤间距 | 100% / 25% |
+| 墙分布计数 / 最小特征尺寸 | 1 / 25% |
+| 切片模式 / 墙层数 | 奇偶（Even-Odd） / 1 |
 
-Windows 用户双击 `AeroSliceConverter.exe`。请保留同目录的 `_internal` 文件夹和 `AeroSliceCLI.exe`，不要只复制一个 EXE。已有版本可以另放文件夹保存。
+以下是实测样件的配套参数。换用其他零件时，请按该件的设计要求调整顶底层、填充和切片模式。
 
-macOS 目前只提供 Apple Silicon 源码启动和构建支持，**没有经过本项目原生验收的 Mac 成品**，Windows ZIP 不能在 Mac 上直接运行。见 [macOS 说明](docs/macos_apple_silicon.md)。
-
-## 0.3.0 更新了什么
-
-- **默认连续薄壁 + Regular**：从原始曲面建立有限厚度的连续实体，不再默认叠加逐层薄片。
-- **增加 Surface 外皮类型**：封闭但没有材料厚度的外皮可以显式重建为空腔薄壁；真正的闭合实体仍可保留。
-- **Regular 支持原始平底处理**：对检测到闭合平底边的零件，去除重建时向原底面下方延伸的材料。
-- **导出前实际切片验证**：默认用本机拓竹和用户的完整项目模板切片，检查每个预期非空层的材料边界采样。失败时不发布成品文件。
-- **检查实际写出的文件**：先暂存、回读、验证，再发布同一份文件；不覆盖原始模型或已有成品。复用转换结果时，刀路验证仍会重新执行。
-
-完整变更见 [0.3.0 发布说明](docs/release_0.3.0.md)。
-
-## 第一次使用
-
-1. **导入原始模型。** 支持 STL / 3MF 和文件夹导入。STL 按毫米处理，请核对尺寸；不要把旧逐层成品当成原始 Surface 再次加厚。
-2. **确认结构类型。** 开放复杂曲面可从“自动判断”开始。封闭却没有厚度的外皮选“Surface 外皮”；真正的实体选“保留闭合实体”。自动判断无法替代设计意图判断。
-3. **设置几何参数。** 默认壁厚 0.45 mm、曲面重建精度 0.10 mm。需要时启用“保留原始平底”。连续双侧加厚会使外轮廓名义上增加约半个壁厚，应核对孔槽、拼接面和间隙。
-4. **准备拓竹模板。** 在 Bambu Studio 中选好目标打印机、工艺和耗材，将一个已能正常切片的项目另存为完整 3MF。纯几何 3MF 不含所需打印配置。
-5. **配置验证。** 在软件右侧选择“拓竹程序和项目模板”，保留“导出前运行拓竹刀路验证”。模板中的模型、图片、对象覆盖设置和可变层高不会复制到验证工程。
-6. **一键转换并导出。** 选择输出目录，等待明确的成功或失败提示。进度 100% 本身不代表已成功导出。
-7. **查看成品设置卡。** 导出仍是纯几何 STL / 3MF。在拓竹中使用相同模板和记录的设置，并查看实际外皮、筋板、薄尾缘与首层刀路；换机型或工艺后重新验证。
-
-明确取消验证勾选后，可以仅导出几何。此时界面会显示“未验证刀路”，不能把它当作通过切片验证的结果。桌面输出只包含模型文件，不自动附带 JSON 或最终打印 G-code；设置卡 TXT 由用户主动另存。
-
-## 三个容易混淆的数值
-
-| 参数 | 在哪里设置 | 决定什么 |
-| --- | --- | --- |
-| 几何壁厚，例如 0.45 mm | 转换器 | 重建实体的材料厚度 |
-| 重建精度，例如 0.10 mm | 转换器 | 曲面近似与计算量，不是打印层高 |
-| 打印层高、首层高度、挤出线宽 | 切片器 | 实际分层和挤出路径，仍受几何与墙生成器影响 |
-
-连续薄壁不绑定打印层高，**不等于可以仅靠改变切片线宽就独立控制所有外皮和筋板的实际宽度**。已有几何厚度仍影响墙数、填充与细节保留；必要时应重新转换。
-
-## 验证了什么，还没有验证什么
-
-| 检查 | 0.3.0 记录 |
+| 样件工艺 | 实测设置 |
 | --- | --- |
-| 源码回归 | 131 项测试通过；源码 ZIP 解压后也通过同一套测试 |
-| 打包程序 | Windows GUI / CLI 均完成转换、实际切片、验证与导出流程 |
-| 合成带筋机翼 | P1S 0.4、Regular、0.20 mm 层高；160 层、415214 个边界采样点，零未覆盖 |
-| StartUP 机翼 2 | 几何检查通过；指定模板下边界覆盖约 99.4%，端部仍有局部未覆盖点，严格验证会拦截 |
-| X2D / P2S | 尚未独立验收；需要各自完整模板重新验证 |
-| PrusaSlicer / OrcaSlicer | 属于模型兼容目标，完整流程尚未独立验收 |
-| 实物打印、强度与飞行 | 未由上述软件检查证明 |
+| 打印机 / 喷嘴 / 材料 | X2D / 0.4 mm / PLA（1.26 g/cm³） |
+| 层高 / 首层 | 0.25 mm / 0.20 mm |
+| 外墙 / 内墙标称线宽 | 0.42 mm / 0.45 mm |
+| 顶层 / 底层 / 稀疏填充 | 0 / 3 / 0% |
+| 切片间隙闭合半径 / 支撑 | 0.049 mm / 关闭 |
 
-本版实际切片记录使用 **Bambu Studio 02.09.01.70**。验证采用 Arachne、所选 Regular / Even-Odd、固定模板层高、零 XY / 象脚补偿、无底筏、关闭圆弧拟合；温度、流量和速度来自用户模板，不提供适用于所有耗材的通用温度或发泡流量。
+### 为什么推荐 Arachne
 
-边界采样间隔不超过 0.20 mm，按每段线宽半径另加 0.10 mm 几何容差判断覆盖；切平面取下侧 0.00001 mm 极限，避免共面端盖歧义。回抽偿还、支撑、裙边和启动排料不算模型覆盖证据。遇到未覆盖点、未知路径类型、无法解释的喷头编号或超出完整验证预算时，不会自动判定通过。当前不做多材料映射。
+在同一份 **Elevator1 右件 0.45 mm 重建网格** 上，经典模式虽然设为一层墙，部分薄壁仍出现两条高度重叠的路径。Arachne 能在这些位置合并走线。调整过渡角度后，更多筋根处的外墙可以连续铺料。
 
-**边界采样不是连续材料体积覆盖证明，也不是原版 Cura 刀路等价或实物打印证明。** 小于采样尺度的细节、局部填充、孔槽尺寸、层间结合、拉丝和气泡仍需检查。较小的重建精度数值通常需要更多内存和时间，不保证一定成功。
+| 墙生成器 | 过渡角度 | 墙最小线宽 | 拓竹估重 |
+| --- | ---: | ---: | ---: |
+| 经典 | — | — | 32.78 g |
+| Arachne 基准 | 10° | 85% | 19.24 g |
+| Arachne 轻量备选 | 50° | 85% | 19.36 g |
+| **Arachne 推荐** | **50°** | **80%** | **19.87 g** |
 
-## 旧逐层 Even-Odd 方案
+![第 173 层直筋与外皮的连接处，左为 Arachne 基准，右为推荐设置](docs/images/arachne-173.png)
 
-只在手动选择“逐层重建”时使用。切片层高和首层高度都须匹配重建层高，使用 Even-Odd、Arachne，保持原 Z 方向和层高基准，关闭自适应层高。逐层成品可能有台阶和相邻层接触面；不要整栈自动修复、布尔合并或再次加厚。需要更改重建层高时，重新导入原始模型。
+橙线是重建网格截面，深绿线是挤出中心线，浅绿是根据 G-code 线宽估算的铺料范围。箭头处的局部缺口在右图中已接上。
 
-## 常见问题
+> 结果来自 Bambu Studio 02.09.01.70 实际切片，尚未试打。19.87 g 只对应此样件。其他材料、网格和打印机需要重新验证。模型自带的凸起、接缝和挤出起停仍可能留下痕迹。参见[完整对照和局限](docs/arachne.md)。
 
-| 现象 | 处理方法 |
-| --- | --- |
-| 提示需要完整模板 | 在拓竹中另存包含打印机、工艺与耗材的原生 3MF 项目，不能用纯几何模型代替 |
-| 开放曲面无法保留为实体 | 恢复自动重建或指定正确曲面角色；不能靠“保留实体”跳过实体化 |
-| 原本应为空腔却变成实心 | 检查是否将封闭零厚度外皮当成了普通闭合实体，改选 Surface 外皮并重新转换 |
-| 几何通过，但刀路检查失败 | 保留首条错误、层号和模板条件，查看缺失部位；不要仅为了导出就把失败当成通过 |
-| 连续薄壁仍有三角纹理 | 输出仍是近似三角网格，不是无损 CAD 曲面；旧逐层成品也不会因改参数而自动变光滑 |
-| 实物拉丝、孔洞或气泡 | 软件不能单凭几何诊断打印温度、流量、回抽、耗材含水率或机械状态 |
+## 首次转换
 
-## 从源码运行
+1. 导入原始 STL 或 3MF，选择“连续薄壁”。开放外皮和筋板可先用自动判断。应保留体积的零件选择“保留闭合实体”。
+2. 可先试目标壁厚 0.45 mm、重建精度 0.10 mm，开启“贴合原始曲面”和“精细平顺”。这两个尺寸分别控制几何厚度和重建精度，打印层高另行设置。
+3. 选择输出目录，导出到新文件。对照原件检查舱口、孔位、筋板和装配面。双侧加厚会改变外形尺寸。
+4. 切片后逐层查看筋板有无断线、开口有无封堵、外墙有无重复挤出。先试打小件，再决定是否批量使用。
 
-Windows 推荐 **Python 3.12 x64**：
+**版本说明**　此版本的连续薄壁转换默认使用 Regular。上表的奇偶模式是针对重建样件的拓竹工艺选择。单独的“拓竹奇偶项目”属于实验功能，可能改变结构或增加接缝，本页数据不适用于该路径。
+
+## 源码启动
+
+建议使用 Python 3.12。源码包不含已编译程序、第三方运行库或商业航模文件。
+
+### Windows
+
+在解压后的项目根目录打开 PowerShell，执行以下命令。
 
 ```powershell
-git clone https://github.com/Fiji25/AeroSlice-Converter-.git
-cd AeroSlice-Converter-
 py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-.venv\Scripts\python.exe main.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
 ```
 
-运行测试与 Windows 构建：
+首次安装后可双击 `run.bat`。本机构建使用 `build.bat`，生成目录为 `dist_verified/AeroSliceConverter_0.3.4/`。
 
-```powershell
-New-Item -ItemType Directory -Force .tmp
-.venv\Scripts\python.exe -m pytest -q --basetemp .tmp/pytest-local
-.\build.bat
+### macOS
+
+Apple Silicon 测试路径需要 macOS 14 或更新版本及原生 ARM64 Python 3.12。运行 `bash run_macos.command`，详见 [macOS 说明](docs/macos_apple_silicon.md)。
+
+### 测试和命令行
+
+激活虚拟环境后，在项目根目录执行以下命令。合成样件可用于熟悉操作，无需下载航模。
+
+```sh
+python main.py --help
+python main.py fixtures .tmp/examples
+python -m pytest -q
 ```
-
-Windows 构建输出位于 `dist_verified/AeroSliceConverter_0.3.0/`。macOS 原生构建入口为 `tools/build_macos.py`，依赖与平台限制见 [macOS 文档](docs/macos_apple_silicon.md)。
-
-命令行示例：
-
-```text
-AeroSliceCLI convert input.stl --output out --verify-template printer.3mf --slicer-exe "C:/path/to/bambu-studio.exe"
-AeroSliceCLI convert input.stl --output out --geometry-only
-AeroSliceCLI convert input.stl --output out --reconstruction layered --mode even-odd --geometry-only
-```
-
-验证与 `--geometry-only` 必须明确选择其一。批量使用 `batch` 子命令；手工角色及混合结构宜先逐件确认。
 
 ## 反馈与许可
 
-提交问题时请附软件版本、原始或已转换模型、重建方式、壁厚 / 精度、切片器与机型、层高 / 首层高度、首条错误和问题层截图。只分享有权公开的最小复现，**不要上传付费航模或私人打印项目**。
+提交问题前请阅读[参与说明](CONTRIBUTING.md)。提供版本、参数和可复现步骤，隐去个人路径，请勿上传无权公开的模型或工程。
 
-本项目为实验性的源码可见项目，**项目统一许可及贡献者商业授权安排仍待确定**，不能因仓库公开就视为获得任意商业或再分发授权。MeshLib 等依赖适用各自许可，当前依赖具有非商业及第三方转移限制；使用、构建或分发前请阅读 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本版没有扩大这些授权。
-
-赞助是自愿支持，不是购买软件或获得售卖权。作者计划结合贡献质量、影响及维护投入，讨论从实际收到的赞助中回馈贡献者；不承诺固定金额、比例或时间。参与改进见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+项目统一许可及贡献者商业授权安排待定。仓库公开不代表获得任意商业使用或再分发授权。第三方依赖另有许可，尤其请在打包和分发前核对 [MeshLib 等依赖的声明](THIRD_PARTY_NOTICES.md)。
 
 ## English
 
-AeroSlice Converter reconstructs zero-thickness RC-aircraft skins and ribs originally intended for Cura Surface mode into STL / geometry 3MF for solid slicing. **0.3.0 defaults to continuous thin-wall reconstruction and Regular slicing.** Legacy layered Even-Odd reconstruction remains an explicit option.
+AeroSlice Converter turns surface meshes into thin-wall STL or 3MF geometry. For the tested 0.45 mm reconstructed part, start with **Arachne, 50° wall transitioning threshold angle and 80% minimum wall width** in Bambu Studio. Inspect the ribs, openings and seams before printing. The 19.87 g estimate applies to one X2D slicing test only. No physical print has been verified.
 
-Download the complete Windows x64 archive from [v0.3.0 Releases](https://github.com/Fiji25/AeroSlice-Converter-/releases/tag/v0.3.0), extract it, and launch `AeroSliceConverter.exe`. Keep `_internal` beside the executables. Source/build support is provided for Apple Silicon; native macOS execution has not been accepted.
-
-Import the original model. Explicitly mark closed zero-thickness skins as **Surface 外皮**; preserve genuine closed solids. Geometry thickness and reconstruction accuracy are separate from printing layer height and extrusion width. Continuous reconstruction thickens both sides and may shift the exterior by approximately half the chosen thickness.
-
-Export-time Bambu verification is enabled by default. Select the local slicer executable and a complete native Bambu project containing the intended printer, process and filament settings. The test replaces the template geometry, discards object overrides and variable-layer settings, and checks the serialized output before publishing it. Export remains geometry-only: use the same template and recorded settings when importing it into Bambu. Revalidate after changing printers or processes. Explicit **geometry-only** export is available and is labelled unverified.
-
-131 source tests passed. Both packaged Windows entry points completed the GUI conversion, actual slicing, coverage check and export flow. A synthetic ribbed wing passed 160 layers and 415214 boundary samples on a particular P1S setup. **StartUP wing 2 still has local end-contour omissions and is rejected by the strict check. X2D/P2S and complete PrusaSlicer/OrcaSlicer workflows have not been independently accepted.**
-
-Coverage checks sample every expected nonempty layer at intervals no greater than 0.20 mm, with extrusion half-width plus 0.10 mm tolerance. Purge, adhesion and support paths do not count. This is not a continuous-volume, Cura-path-equivalence, physical-print, strength or flight-readiness proof. Small details, local fill and dimensional changes still require inspection. See the [release notes](docs/release_0.3.0.md) for conditions and limitations.
-
-The project-wide license and contributor commercial arrangements remain pending. Source availability is not a blanket commercial or redistribution grant. Dependencies have separate terms, including MeshLib restrictions; consult [third-party notices](THIRD_PARTY_NOTICES.md) before use or distribution.
+Use Python 3.12, install `requirements.txt` in a virtual environment, then run `python main.py`. See [third-party notices](THIRD_PARTY_NOTICES.md) before distribution. The project-wide license is pending.

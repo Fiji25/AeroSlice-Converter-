@@ -48,6 +48,20 @@ def layer_region(segments,width,diagnostics=None):
     return region,raw
 
 
+def _compact_region(region, raw, width, diagnostics):
+    """Reduce redundant contour vertices, keeping every branch and hole."""
+    for tol in (min(.035,width*.08),min(.018,width*.04)):
+        compact = shapely.simplify(region,tol,preserve_topology=True)
+        if compact.is_empty or not compact.is_valid:
+            continue
+        if abs(compact.area-region.area) > .003*region.area:
+            continue
+        if shapely.covers(shapely.buffer(compact,.008,quad_segs=1),raw):
+            diagnostics['contour_tolerance_mm'] = tol
+            return compact
+    return region
+
+
 def extrude_region(region,z0,height):
     polygons=[region] if region.geom_type=='Polygon' else list(region.geoms)
     contours=[]
@@ -127,9 +141,12 @@ def convert_layered(model,options=None,ctx=None):
             except GeometryError as error:
                 raise GeometryError(f'{parts[0].name} 第{index+1}层（Z={sample:.6f} mm）：{error}') from error
             if region is None:continue
+            if (last-first)*len(mesh.faces)>5_000_000:
+                region=_compact_region(region,raw,options.thickness,diagnostics)
             slab=extrude_region(region,z0,z1-z0);total_faces+=len(slab.faces)
             if total_faces>3_000_000:
                 raise GeometryError('逐层网格超过300万面限制；请提高重建层高或分件导出')
+            slab._cache.clear()
             meshes.append(slab)
             layer=dict(index=index+1,sample_z_mm=sample,z0_mm=z0,z1_mm=z1,
                 segments=len(segments),source_length_mm=float(raw.length),material_area_mm2=float(region.area),
@@ -137,6 +154,7 @@ def convert_layered(model,options=None,ctx=None):
             layer.update(diagnostics);layers.append(layer)
         if not meshes:raise GeometryError(f'{parts[0].name} 没有可重建的截线，请检查方向或选择连续曲面方式')
         result=trimesh.util.concatenate(meshes)
+        meshes.clear()
         output.append(Part(parts[0].name+' [逐层成品]',result,group,'solid'))
         records.append(dict(name=parts[0].name,group=group,layers=layers,layer_count=len(layers),
             faces=len(result.faces),all_sections_covered=True,xy_check_tolerance_mm=.008,

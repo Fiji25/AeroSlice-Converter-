@@ -11,6 +11,9 @@ def execute_job(job, args, queue, cancel):
             from .analysis import analyze
             model = load_model(args["path"], ctx, max_faces=Options().max_faces,split=False)
             result = (model, analyze(model, ctx=ctx.scaled(10,90),quick=True))
+        elif job == "editable":
+            from .editable import create
+            result=create(args,ctx)
         elif job == "convert":
             from .ready import convert_ready
             result = convert_ready(args['model'],args['options'],ctx,
